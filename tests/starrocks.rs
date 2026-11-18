@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
 use spelaion_driver_api::{
-    ConnectParams, Connection, Driver, DriverError, ExecEvent, ExecOptions, InsertTarget,
-    ObjectKind, TextRows, bound_placeholder,
+    ConnectParams, Connection, DependencyKind, Driver, DriverError, ExecEvent, ExecOptions,
+    InsertTarget, ObjectKind, TextRows, bound_placeholder,
 };
 use spelaion_driver_mysql::MysqlDriver;
 
@@ -96,6 +96,11 @@ async fn starrocks_is_browsed_keyed_and_cancelled_and_refuses_what_it_cannot_pre
             assert_eq!(*table, conn.describe_table(&db, &table.object.name).await?);
         }
         assert!(conn.relation_definition(&db, "v").await?.contains("VIEW"));
+        // A relation's details (SpelaionDB's SDB-393): what a view reads is not recorded.
+        assert!(!conn.object_properties(&db, "parent").await?.is_empty());
+        assert_eq!(conn.table_partitions(&db, "parent").await?, None);
+        let told = conn.object_dependencies(&db, "v").await?.expect("told");
+        assert!(told.untracked.contains(&DependencyKind::Table), "{told:?}");
         conn.list_server_objects().await?;
 
         // What it cannot prepare is refused up front, and would indeed fail.

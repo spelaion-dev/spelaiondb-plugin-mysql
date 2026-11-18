@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
 use spelaion_driver_api::{
-    ConnectParams, Connection, Driver, DriverError, ExecEvent, ExecOptions, ObjectKind,
-    TransactionState,
+    ConnectParams, Connection, DependencyKind, Driver, DriverError, ExecEvent, ExecOptions,
+    ObjectKind, TransactionState,
 };
 use spelaion_driver_mysql::MysqlDriver;
 
@@ -88,6 +88,39 @@ async fn tidb_browses_follows_transactions_and_cancels() {
                 .any(|k| k.table == "child" && k.columns == ["parent"])
         );
         assert!(conn.relation_definition(&db, "v").await?.contains("VIEW"));
+        // A relation's details (SpelaionDB's SDB-393). TiDB records foreign keys and partitions,
+        // not what a view reads, and says so.
+        assert!(!conn.object_properties(&db, "parent").await?.is_empty());
+        assert_eq!(conn.table_partitions(&db, "parent").await?, None);
+        run(
+            conn,
+            "create table years (y int) partition by range (y) \
+             (partition a values less than (2026), partition b values less than maxvalue)",
+        )
+        .await?;
+        let years = conn
+            .table_partitions(&db, "years")
+            .await?
+            .expect("partitioned");
+        let bounds: Vec<_> = years
+            .partitions
+            .iter()
+            .map(|p| (p.name.as_str(), p.bound.as_deref()))
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                ("a", Some("VALUES LESS THAN (2026)")),
+                ("b", Some("VALUES LESS THAN (MAXVALUE)"))
+            ]
+        );
+        let told = conn
+            .object_dependencies(&db, "parent")
+            .await?
+            .expect("told");
+        assert_eq!(told.used_by.len(), 1, "{told:?}");
+        assert_eq!(told.used_by[0].name, "child");
+        assert!(told.untracked.contains(&DependencyKind::View), "{told:?}");
         conn.list_server_objects().await?;
 
         run(conn, "start transaction").await?;
