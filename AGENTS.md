@@ -25,6 +25,9 @@ says only what is different in this repository.
   `describe_tables` (SpelaionDB's SDB-220) is every table of a schema in the catalog queries of
   one: both go through `introspect::describe`, with or without the table's name, so the two
   cannot differ (`tests/mysql.rs` compares them, and so does SpelaionDB's conformance set).
+  `details.rs` reads a relation's properties, partitions and dependencies (SpelaionDB's
+  SDB-393). What a server's catalog does not record (MariaDB, TiDB, GreptimeDB and StarRocks
+  lack some of its tables) is said "not told" or named as untracked, never an empty list.
 - `src/bin/spelaiondb-plugin-mysql.rs`: the program. It hands the two drivers to
   `spelaion_plugin_sdk::run` and nothing else.
 - `tests/mysql.rs`: the type zoo, which compares every type with the server's text, on both

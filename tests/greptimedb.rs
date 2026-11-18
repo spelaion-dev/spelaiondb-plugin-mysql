@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
 use spelaion_driver_api::{
-    ConnectParams, Connection, Driver, DriverError, ExecEvent, ExecOptions, LogicalType, ObjectKind,
+    ConnectParams, Connection, DependencyKind, Driver, DriverError, ExecEvent, ExecOptions,
+    LogicalType, ObjectKind,
 };
 use spelaion_driver_mysql::MysqlDriver;
 
@@ -170,6 +171,40 @@ async fn greptimedb_is_browsed_and_its_rows_are_keyed_by_their_time_index() {
         assert_eq!(tables.len(), 3);
         for table in &tables {
             assert_eq!(*table, conn.describe_table(&db, &table.object.name).await?);
+        }
+
+        // A relation's details (SpelaionDB's SDB-393). A table that is not partitioned is one
+        // partition in this catalog, and is not shown as partitioned.
+        let properties = conn.object_properties(&db, "logs").await?;
+        assert!(
+            properties
+                .iter()
+                .any(|p| p.name == "engine" && p.value == "mito"),
+            "{properties:?}"
+        );
+        assert_eq!(conn.table_partitions(&db, "bare").await?, None);
+        run(
+            conn,
+            "create table spread (host string, ts timestamp(3) time index, primary key (host)) \
+             partition on columns (host) (host < 'm', host >= 'm')",
+        )
+        .await?;
+        let spread = conn
+            .table_partitions(&db, "spread")
+            .await?
+            .expect("partitioned");
+        assert_eq!(spread.key, "host");
+        let bounds: Vec<_> = spread
+            .partitions
+            .iter()
+            .map(|p| p.bound.as_deref())
+            .collect();
+        assert_eq!(bounds, [Some("host < m"), Some("host >= m")]);
+        // It has no foreign keys, and records neither triggers nor what a view reads.
+        let told = conn.object_dependencies(&db, "bare").await?.expect("told");
+        assert!(told.uses.is_empty() && told.used_by.is_empty(), "{told:?}");
+        for kind in [DependencyKind::View, DependencyKind::Trigger] {
+            assert!(told.untracked.contains(&kind), "{told:?}");
         }
         Ok::<(), DriverError>(())
     }

@@ -11,30 +11,32 @@ use spelaion_driver_api::{
 use crate::{Flavor, MysqlConnection, Server};
 
 /// A row of the catalog, as text.
-type Row = Vec<Option<String>>;
+pub(crate) type Row = Vec<Option<String>>;
 
 const SYSTEM_SCHEMAS: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
 
-fn text(row: &[Option<String>], i: usize) -> String {
+pub(crate) fn text(row: &[Option<String>], i: usize) -> String {
     row.get(i).cloned().flatten().unwrap_or_default()
 }
 
-fn opt(row: &[Option<String>], i: usize) -> Option<String> {
+pub(crate) fn opt(row: &[Option<String>], i: usize) -> Option<String> {
     row.get(i).cloned().flatten().filter(|s| !s.is_empty())
 }
 
 /// The error says a catalog table itself is missing (`information_schema.check_constraints`):
 /// MySQL before 8.0.16 has none (it parsed CHECK constraints and ignored them), nor do servers
 /// that speak MySQL's protocol without that catalog (SingleStore, StarRocks; SpelaionDB's
-/// SDB-170). Each words it its own way and with its own code. A permission error or any other
-/// failure is not this.
-fn missing_catalog_table(error: &DriverError, table: &str) -> bool {
+/// SDB-170), nor does GreptimeDB have every one. Each words it its own way and with its own code.
+/// A permission error or any other failure is not this.
+pub(crate) fn missing_catalog_table(error: &DriverError, table: &str) -> bool {
     let DriverError::Database { message, .. } = error else {
         return false;
     };
     let message = message.to_ascii_lowercase();
     message.contains(table)
-        && (message.contains("unknown table") || message.contains("doesn't exist"))
+        && ["unknown table", "doesn't exist", "table not found"]
+            .iter()
+            .any(|words| message.contains(words))
 }
 
 /// `like` as SQL over `column`, its patterns appended to `params` as `?` (ADR-025).
@@ -661,6 +663,14 @@ mod tests {
                 "{message}"
             );
         }
+        // GreptimeDB, of the tables it lacks.
+        assert!(missing_catalog_table(
+            &database(
+                "(TableNotFound): Failed to plan SQL: Table not found: \
+                 greptime.information_schema.triggers"
+            ),
+            "triggers"
+        ));
         for error in [
             database("SELECT command denied to user 'app'@'%' for table 'check_constraints'"),
             database("Table 't.other' doesn't exist"),
