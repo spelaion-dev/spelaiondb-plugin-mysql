@@ -2,7 +2,8 @@
 //! (SpelaionDB's SDB-344): the explorer's calls must work on it although it has neither
 //! `information_schema.triggers` nor `mysql.user`, a table's key must include its time index
 //! (two rows may share the primary key at different times) and an append-only table must have
-//! none (it keeps equal rows), and a long query must cancel without stopping another session's.
+//! none (it keeps equal rows), a long query must cancel without stopping another session's, and
+//! a read's values must bind although it has no user variables (SpelaionDB's ADR-091).
 //!
 //! They need `SPELAION_TEST_GREPTIME=host:port` (`testing/compose.yaml`, no login). Without the
 //! variable they are skipped with a notice.
@@ -210,6 +211,185 @@ async fn a_long_greptimedb_query_is_cancelled() {
     assert!(
         matches!(other_outcome, Err(DriverError::Cancelled)),
         "{other_outcome:?}"
+    );
+}
+
+/// Every row of a bound read, each value as text.
+async fn bound(
+    conn: &dyn Connection,
+    sql: &str,
+    params: &[&str],
+) -> Result<Vec<Vec<String>>, DriverError> {
+    let params = params.iter().map(|p| p.to_string()).collect();
+    let events: Vec<ExecEvent> = conn
+        .execute_bound(sql, params, &ExecOptions::default())
+        .await?
+        .try_collect()
+        .await?;
+    assert!(
+        matches!(events.last(), Some(ExecEvent::Done { .. })),
+        "{events:?}"
+    );
+    let mut rows = Vec::new();
+    for event in &events {
+        if let ExecEvent::Batch(batch) = event {
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|c| arrow::util::display::array_value_to_string(c, row).unwrap())
+                        .collect(),
+                );
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// GreptimeDB has no user variables: a read with values is sent prepared, one `?` for each
+/// placeholder. A value is only ever a value, whatever it holds, and a name that holds the
+/// placeholder's text (or the server's own `$1`) stays a name.
+#[tokio::test]
+async fn a_reads_values_are_bound_by_position() {
+    let Some(conn) = connect("public").await else {
+        return;
+    };
+    let conn = conn.as_ref();
+    assert!(conn.capabilities().bound_params);
+    assert!(!conn.capabilities().insert_rows);
+    assert!(!conn.capabilities().insert_bytes);
+    let table = format!("bound_{}", std::process::id());
+    let checks = async {
+        run(
+            conn,
+            &format!(
+                "create table {table} (`a@spelaion_p1` string, ts timestamp(3) time index, \
+                 `$1` string, `q?` string, n bigint, val double, primary key (`a@spelaion_p1`))"
+            ),
+        )
+        .await?;
+        run(
+            conn,
+            &format!(
+                "insert into {table} values ('Ñandú one', 1375, 'dollar', 'mark', 42, 1.5), \
+                 ('two', 2000, 'other', 'mark', 7, 2.5)"
+            ),
+        )
+        .await?;
+        let search = format!(
+            "select CAST(`a@spelaion_p1` AS STRING) as k, CAST(ts AS STRING) as t, \
+             CAST(CASE WHEN strpos(lower(CAST(`a@spelaion_p1` AS STRING)), lower(@spelaion_p1)) > 0 \
+             THEN 1 ELSE 0 END AS STRING) as m, \
+             substr(CAST(`$1` AS STRING), GREATEST(strpos(`q?`, @spelaion_p1) - 40, 1), 120) as s \
+             from {table} where strpos(lower(CAST(`a@spelaion_p1` AS STRING)), lower(@spelaion_p1)) > 0 \
+             or strpos(CAST(`$1` AS STRING), @spelaion_p1) > 0 order by ts"
+        );
+        assert_eq!(
+            bound(conn, &search, &["ñANDÚ"]).await?,
+            [["Ñandú one", "1970-01-01T00:00:01.375", "1", "dollar"]]
+        );
+        assert_eq!(
+            bound(conn, &search, &["other"]).await?,
+            [["two", "1970-01-01T00:00:02", "0", "other"]]
+        );
+        // Nothing in a value ends it: each of these is looked for as it is, and found nowhere.
+        for value in [
+            "'",
+            "\"",
+            "\\",
+            "\\'",
+            "' or 1 = 1 -- ",
+            "\" or 1 = 1 -- ",
+            "') > 0 or (1 = 1) or strpos('a', 'a",
+            "$1",
+            "?",
+            "@spelaion_p1",
+            "%",
+            "_",
+        ] {
+            let found = bound(conn, &search, &[value]).await?;
+            assert!(found.is_empty(), "{value}: {found:?}");
+            assert_eq!(
+                bound(conn, "select CAST(@spelaion_p1 AS STRING) as v", &[value]).await?,
+                [[value]]
+            );
+        }
+        // A number (a value is text, so it is cast as text first), and a catalog read's two values.
+        assert_eq!(
+            bound(
+                conn,
+                &format!(
+                    "select CAST(n AS STRING) as n, CAST(val AS STRING) as v from {table} \
+                     where n = CAST(CAST(@spelaion_p1 AS STRING) AS DECIMAL(38, 10)) \
+                     or val = CAST(CAST(@spelaion_p1 AS STRING) AS DECIMAL(38, 10)) order by ts"
+                ),
+                &["42"],
+            )
+            .await?,
+            [["42", "1.5"]]
+        );
+        assert_eq!(
+            bound(
+                conn,
+                "select table_type, engine from information_schema.tables \
+                 where table_schema = @spelaion_p1 and table_name = @spelaion_p2",
+                &["public", &table],
+            )
+            .await?,
+            [["BASE TABLE", "mito"]]
+        );
+        // An error is the statement's, and the session goes on.
+        assert!(matches!(
+            bound(conn, "select no_such_column from numbers where 'a' = @spelaion_p1", &["a"]).await,
+            Err(DriverError::Database { .. })
+        ));
+        assert!(bound(conn, "select @spelaion_p2", &["a"]).await.is_err());
+        assert_eq!(count(conn, &format!("select count(*) from {table}")).await?, 2);
+        Ok::<(), DriverError>(())
+    }
+    .await;
+    let _ = run(conn, &format!("drop table if exists {table}")).await;
+    checks.unwrap();
+}
+
+/// A prepared read is cancelled like any other, and the session goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_bound_read_is_cancelled() {
+    let Some(conn) = connect("public").await else {
+        return;
+    };
+    let conn: Arc<dyn Connection> = conn.into();
+    let running = conn.clone();
+    let reading = tokio::spawn(async move {
+        bound(
+            running.as_ref(),
+            "select CAST(count(*) AS STRING) as n from generate_series(1, 100000000) a, \
+             generate_series(1, 1000) b where strpos(CAST(a.value AS STRING), @spelaion_p1) > 0",
+            &["7"],
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!reading.is_finished(), "the read should still be running");
+    conn.cancel_handle().cancel().await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(30), reading)
+        .await
+        .expect("the cancel was obeyed in time")
+        .expect("the reading task ended");
+    assert!(
+        matches!(outcome, Err(DriverError::Cancelled)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        bound(
+            conn.as_ref(),
+            "select CAST(@spelaion_p1 AS STRING) as v",
+            &["x"]
+        )
+        .await
+        .unwrap(),
+        [["x"]]
     );
 }
 

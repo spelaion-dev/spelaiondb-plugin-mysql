@@ -15,7 +15,9 @@ says only what is different in this repository.
   `MysqlDriver::mariadb()`). `mysql_async`, text protocol, one actor per connection. `DATE`,
   `DATETIME` and `TIMESTAMP` columns are text with their native type (legacy zero dates;
   ADR-005 and ADR-006 there). Bound values are bound to user variables with a prepared `SET`,
-  then read with the text protocol. Cancel is `KILL QUERY` from a second connection,
+  then read with the text protocol; GreptimeDB has none, so there the read itself is prepared,
+  with a `?` where the dialect's scanner finds each placeholder (`positional`, never a text
+  search; SpelaionDB's ADR-091), and its columns must all be text. Cancel is `KILL QUERY` from a second connection,
   remembered for what was sent before it (`cancel.rs`, SpelaionDB's SDB-222): a queued
   statement never starts, a running one is killed again until it ends, and the actor starts
   nothing while a `KILL` is on its way, so it never reaches a later statement. `tests/cancel.rs`
@@ -45,7 +47,7 @@ statements it is sent. It connects, runs what it is sent, cancels, introspects a
 - **The password arrives in `connect` and is written nowhere**: not to a log, an error, a
   file or the environment.
 - **It runs what it is sent.** It never decides whether a statement is a read, and never
-  changes one.
+  changes one (a bound read's placeholders on GreptimeDB, above, are the one exception).
 - **Nothing is run again** after a connection is lost.
 - **It ends when its standard input closes** (the SDK does this).
 - It reads no configuration file, keychain or store of SpelaionDB's, and opens no tunnel: it

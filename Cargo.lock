@@ -1366,8 +1366,8 @@ dependencies = [
 
 [[package]]
 name = "spelaion-dialect"
-version = "0.15.0"
-source = "git+https://github.com/spelaion-dev/spelaiondb?tag=plugin-sdk-v0.4.1#0395784b199e9c46c6167a19b8587eef007246ec"
+version = "0.19.0"
+source = "git+https://github.com/spelaion-dev/spelaiondb?tag=plugin-sdk-v0.6.0#8bcb586498c060743829c8fae4be2d251c7d358e"
 dependencies = [
  "serde_json",
  "spelaion-driver-api",
@@ -1375,8 +1375,8 @@ dependencies = [
 
 [[package]]
 name = "spelaion-driver-api"
-version = "0.15.0"
-source = "git+https://github.com/spelaion-dev/spelaiondb?tag=plugin-sdk-v0.4.1#0395784b199e9c46c6167a19b8587eef007246ec"
+version = "0.19.0"
+source = "git+https://github.com/spelaion-dev/spelaiondb?tag=plugin-sdk-v0.6.0#8bcb586498c060743829c8fae4be2d251c7d358e"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1389,8 +1389,8 @@ dependencies = [
 
 [[package]]
 name = "spelaion-plugin-host"
-version = "0.15.0"
-source = "git+https://github.com/spelaion-dev/spelaiondb?tag=plugin-sdk-v0.4.1#0395784b199e9c46c6167a19b8587eef007246ec"
+version = "0.19.0"
+source = "git+https://github.com/spelaion-dev/spelaiondb?tag=plugin-sdk-v0.6.0#8bcb586498c060743829c8fae4be2d251c7d358e"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1406,8 +1406,8 @@ dependencies = [
 
 [[package]]
 name = "spelaion-plugin-protocol"
-version = "0.15.0"
-source = "git+https://github.com/spelaion-dev/spelaiondb?tag=plugin-sdk-v0.4.1#0395784b199e9c46c6167a19b8587eef007246ec"
+version = "0.19.0"
+source = "git+https://github.com/spelaion-dev/spelaiondb?tag=plugin-sdk-v0.6.0#8bcb586498c060743829c8fae4be2d251c7d358e"
 dependencies = [
  "arrow",
  "serde",
@@ -1418,8 +1418,8 @@ dependencies = [
 
 [[package]]
 name = "spelaion-plugin-sdk"
-version = "0.15.0"
-source = "git+https://github.com/spelaion-dev/spelaiondb?tag=plugin-sdk-v0.4.1#0395784b199e9c46c6167a19b8587eef007246ec"
+version = "0.19.0"
+source = "git+https://github.com/spelaion-dev/spelaiondb?tag=plugin-sdk-v0.6.0#8bcb586498c060743829c8fae4be2d251c7d358e"
 dependencies = [
  "arrow",
  "futures-util",
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "spelaiondb-plugin-mysql"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "arrow",
  "async-trait",
