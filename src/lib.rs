@@ -174,15 +174,16 @@ impl Driver for MysqlDriver {
             Server::Greptime(id) => cancel::CancelTarget::Greptime(id),
             Server::Mysql | Server::StarRocks => cancel::CancelTarget::Mysql(conn.id()),
         };
-        // An import's prepared INSERT and a data search's prepared `SET` of user variables.
-        // GreptimeDB's prepared inserts do not convert the text every value is bound as
-        // ("Expected type: Float64, actual: MYSQL_TYPE_VAR_STRING"), and it has no user variables
-        // ("variable has no type information"); StarRocks 3.4 prepares neither ("This command is
-        // not supported in the prepared statement protocol yet", 1295). There the import and the
-        // data search are refused, not half done or sent.
-        let prepares_writes = match server {
-            Server::Mysql => true,
-            Server::Greptime(_) | Server::StarRocks => false,
+        // An import's prepared INSERT and a data search's bound value. GreptimeDB's prepared
+        // inserts do not convert the text every value is bound as ("Expected type: Float64,
+        // actual: MYSQL_TYPE_VAR_STRING"); its reads bind it, prepared themselves
+        // (`BoundReads::Prepared`). StarRocks 3.4 prepares neither ("This command is not supported
+        // in the prepared statement protocol yet", 1295). What a server cannot do is refused, not
+        // half done or sent.
+        let (prepares_writes, bound_reads) = match server {
+            Server::Mysql => (true, Some(BoundReads::UserVariables)),
+            Server::Greptime(_) => (false, Some(BoundReads::Prepared)),
+            Server::StarRocks => (false, None),
         };
         let canceller = cancel::Canceller::new(opts, timeout, target);
         let (requests, receiver) = mpsc::channel(8);
@@ -191,6 +192,7 @@ impl Driver for MysqlDriver {
             receiver,
             Some(params.database.clone()),
             canceller.clone(),
+            bound_reads,
         ));
         Ok(Box::new(MysqlConnection {
             requests,
@@ -208,7 +210,7 @@ impl Driver for MysqlDriver {
                 editable_results: false,
                 schemas: true,
                 insert_rows: prepares_writes,
-                bound_params: prepares_writes,
+                bound_params: bound_reads.is_some(),
                 // Bound as they are, like text: a binary column keeps them (SDB-464).
                 insert_bytes: prepares_writes,
             },
@@ -229,7 +231,8 @@ enum Request {
         /// Its number for cancelling (`cancel::Canceller::submit`).
         id: u64,
         sql: String,
-        /// Bound to `@spelaion_p1`, `@spelaion_p2`… before the statement runs (ADR-043).
+        /// The values of `@spelaion_p1`, `@spelaion_p2`… in the statement (ADR-043), bound as
+        /// [`BoundReads`] says.
         params: Vec<String>,
         batch_size: usize,
         events: mpsc::Sender<Result<ExecEvent>>,
@@ -257,12 +260,23 @@ enum Request {
     },
 }
 
+/// How a read with bound values (`execute_bound`) reaches the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundReads {
+    /// The values go to user variables with a prepared `SET`; the statement is sent as it is.
+    UserVariables,
+    /// The statement itself is prepared, with a `?` where each placeholder is (GreptimeDB, which
+    /// has no user variables; SpelaionDB's ADR-091).
+    Prepared,
+}
+
 /// Owns the connection until every handle is dropped.
 async fn actor(
     mut conn: Conn,
     mut requests: mpsc::Receiver<Request>,
     database: Option<String>,
     canceller: Arc<cancel::Canceller>,
+    bound_reads: Option<BoundReads>,
 ) {
     let mut context = DatabaseContext::new(ContextDialect::Mysql, database);
     // An error is an ERR packet, which carries no status: the last OK packet may be older than
@@ -294,7 +308,23 @@ async fn actor(
                 let outcome = if params.is_empty() {
                     execute(&mut conn, &sql, batch_size, &events, &killed).await
                 } else {
-                    execute_bound(&mut conn, &sql, params, batch_size, &events, &killed).await
+                    match bound_reads {
+                        Some(BoundReads::UserVariables) => {
+                            execute_bound(&mut conn, &sql, params, batch_size, &events, &killed)
+                                .await
+                        }
+                        Some(BoundReads::Prepared) => {
+                            execute_prepared(&mut conn, &sql, &params, batch_size, &events, &killed)
+                                .await
+                        }
+                        None => {
+                            let refused = DriverError::Other(
+                                "this server cannot bind a read's values".into(),
+                            );
+                            let _ = events.send(Err(refused)).await;
+                            ExecutionOutcome::Failed
+                        }
+                    }
                 };
                 canceller.end(id);
                 let complete = matches!(outcome, ExecutionOutcome::Complete);
@@ -427,8 +457,6 @@ async fn rows(conn: &mut Conn, sql: &str, params: Vec<String>) -> Result<Rows> {
         .collect())
 }
 
-/// Runs one statement and streams its first result set. If the receiver goes away (tab
-/// closed), reading stops; the connection discards the rest before the next statement.
 /// An interrupted response may have changed context before the client lost its result.
 enum ExecutionOutcome {
     Complete,
@@ -436,6 +464,8 @@ enum ExecutionOutcome {
     Uncertain,
 }
 
+/// Runs one statement and streams its first result set. If the receiver goes away (tab
+/// closed), reading stops; the connection discards the rest before the next statement.
 async fn execute(
     conn: &mut Conn,
     sql: &str,
@@ -443,19 +473,124 @@ async fn execute(
     events: &mpsc::Sender<Result<ExecEvent>>,
     killed: &(dyn Fn() -> bool + Sync),
 ) -> ExecutionOutcome {
-    let send = |event| async move { events.send(event).await.is_ok() };
-    let mut result = match conn.query_iter(sql).await {
-        Ok(result) => result,
+    let streamed = match conn.query_iter(sql).await {
+        Ok(result) => stream(result, sql, batch_size, events).await,
+        Err(e) => return refused(e, sql, events).await,
+    };
+    match streamed {
+        Ok(rows_affected) => complete(conn, sql, rows_affected, events, killed).await,
+        Err(outcome) => outcome,
+    }
+}
+
+/// Runs `sql` prepared, its `@spelaion_p1`, `@spelaion_p2`… sent as the parameters `params`
+/// (each as often as the statement names it), and streams its result as [`execute`] does. The
+/// binary protocol answers here, whose text values are the text protocol's: SpelaionDB's reads
+/// ask every column as text (its ADR-091, point 4).
+async fn execute_prepared(
+    conn: &mut Conn,
+    sql: &str,
+    params: &[String],
+    batch_size: usize,
+    events: &mpsc::Sender<Result<ExecEvent>>,
+    killed: &(dyn Fn() -> bool + Sync),
+) -> ExecutionOutcome {
+    let (prepared, order) = match positional(sql, params.len()) {
+        Ok(found) => found,
         Err(e) => {
-            let definite = matches!(&e,mysql_async::Error::Server(server) if server.code!=ER_QUERY_INTERRUPTED);
-            send(Err(map_error_in(e, sql))).await;
-            return if definite {
-                ExecutionOutcome::Failed
-            } else {
-                ExecutionOutcome::Uncertain
-            };
+            let _ = events.send(Err(e)).await;
+            return ExecutionOutcome::Failed;
         }
     };
+    let values: Vec<mysql_async::Value> = order
+        .into_iter()
+        .map(|i| mysql_async::Value::Bytes(params[i].clone().into_bytes()))
+        .collect();
+    let bound = mysql_async::Params::Positional(values);
+    let streamed = match conn.exec_iter(prepared.as_str(), bound).await {
+        Ok(result) => stream(result, sql, batch_size, events).await,
+        Err(e) => return refused(e, sql, events).await,
+    };
+    match streamed {
+        Ok(rows_affected) => complete(conn, sql, rows_affected, events, killed).await,
+        Err(outcome) => outcome,
+    }
+}
+
+/// `sql` with a `?` in place of each `@spelaion_pN`, and which of the `count` values (from 0)
+/// each `?` is, in order. Only the dialect's scanner says where code is (SpelaionDB's ADR-065):
+/// a string, a quoted name or a comment that holds the same text is left as it is, and so is a
+/// longer variable's name. A placeholder without a value, or a `?` already in the code (the
+/// server would count it as one more), is refused.
+fn positional(sql: &str, count: usize) -> Result<(String, Vec<usize>)> {
+    const PREFIX: &str = "@spelaion_p";
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '@');
+    let mut prepared = String::with_capacity(sql.len());
+    let mut order = Vec::new();
+    let mut copied = 0;
+    for range in MysqlDialect.code_ranges(sql) {
+        if sql[range.clone()].contains('?') {
+            return Err(DriverError::Other(
+                "a statement with bound values cannot hold a ? of its own".into(),
+            ));
+        }
+        let mut from = range.start;
+        while let Some(found) = sql[from..range.end].find(PREFIX) {
+            let at = from + found;
+            let digits_at = at + PREFIX.len();
+            let digits = sql[digits_at..range.end]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            let end = digits_at + digits;
+            from = end;
+            let inside_a_name = sql[..at].chars().next_back().is_some_and(in_name)
+                || sql[end..].chars().next().is_some_and(in_name);
+            if digits == 0 || inside_a_name {
+                continue;
+            }
+            let index = sql[digits_at..end]
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=count).contains(n))
+                .ok_or_else(|| {
+                    DriverError::Other(format!("no value was given for {}", &sql[at..end]))
+                })?;
+            prepared.push_str(&sql[copied..at]);
+            prepared.push('?');
+            copied = end;
+            order.push(index - 1);
+        }
+    }
+    prepared.push_str(&sql[copied..]);
+    Ok((prepared, order))
+}
+
+/// Says why the server did not start a statement.
+async fn refused(
+    e: mysql_async::Error,
+    sql: &str,
+    events: &mpsc::Sender<Result<ExecEvent>>,
+) -> ExecutionOutcome {
+    let definite =
+        matches!(&e,mysql_async::Error::Server(server) if server.code!=ER_QUERY_INTERRUPTED);
+    let _ = events.send(Err(map_error_in(e, sql))).await;
+    if definite {
+        ExecutionOutcome::Failed
+    } else {
+        ExecutionOutcome::Uncertain
+    }
+}
+
+/// Streams a statement's first result set to its end and returns its affected rows, when it
+/// counts them; `Err` when it stopped before that (the reason is already sent).
+async fn stream<P: mysql_async::prelude::Protocol>(
+    mut result: mysql_async::QueryResult<'_, '_, P>,
+    sql: &str,
+    batch_size: usize,
+    events: &mpsc::Sender<Result<ExecEvent>>,
+) -> std::result::Result<Option<u64>, ExecutionOutcome> {
+    let send = |event| async move { events.send(event).await.is_ok() };
     let columns = result.columns().unwrap_or_else(|| Arc::from(Vec::new()));
     if !columns.is_empty() {
         // Every column's type comes from its metadata: no value decides it, so a value far down
@@ -466,7 +601,7 @@ async fn execute(
             .collect();
         let schema = Arc::new(ResultSchema::new(metas));
         if !send(Ok(ExecEvent::Columns(schema.clone()))).await {
-            return ExecutionOutcome::Uncertain;
+            return Err(ExecutionOutcome::Uncertain);
         }
         let new_builders = || {
             schema
@@ -484,7 +619,7 @@ async fn execute(
                 Ok(None) => break,
                 Err(e) => {
                     send(Err(map_error_in(e, sql))).await;
-                    return ExecutionOutcome::Uncertain;
+                    return Err(ExecutionOutcome::Uncertain);
                 }
             };
             row_number += 1;
@@ -496,29 +631,40 @@ async fn execute(
                         mismatch,
                     )))
                     .await;
-                    return ExecutionOutcome::Uncertain;
+                    return Err(ExecutionOutcome::Uncertain);
                 }
             }
             pending += 1;
             if pending == batch_size {
                 let batch = finish(&schema, &mut builders);
                 if !send(batch.map(ExecEvent::Batch)).await {
-                    return ExecutionOutcome::Uncertain;
+                    return Err(ExecutionOutcome::Uncertain);
                 }
                 pending = 0;
             }
         }
         if pending > 0 && !send(finish(&schema, &mut builders).map(ExecEvent::Batch)).await {
-            return ExecutionOutcome::Uncertain;
+            return Err(ExecutionOutcome::Uncertain);
         }
     }
     let affected = result.affected_rows();
     // Only the first result set is shown; the rest (from procedures) is discarded.
     if let Err(e) = result.drop_result().await {
         send(Err(map_error_in(e, sql))).await;
-        return ExecutionOutcome::Uncertain;
+        return Err(ExecutionOutcome::Uncertain);
     }
-    let rows_affected = (columns.is_empty() && reports_row_count(sql)).then_some(affected);
+    Ok((columns.is_empty() && reports_row_count(sql)).then_some(affected))
+}
+
+/// Ends a statement whose result was read whole: its warnings, then `Done`.
+async fn complete(
+    conn: &mut Conn,
+    sql: &str,
+    rows_affected: Option<u64>,
+    events: &mpsc::Sender<Result<ExecEvent>>,
+    killed: &(dyn Fn() -> bool + Sync),
+) -> ExecutionOutcome {
+    let send = |event| async move { events.send(event).await.is_ok() };
     // The server counts the statement's warnings and notes in its last OK packet: only when
     // there are some does it cost a round trip to read them (ADR-035).
     if conn.get_warnings() > 0 && dialect::first_word(sql) != "show" {
@@ -1030,6 +1176,48 @@ fn map_error_in(e: mysql_async::Error, sql: &str) -> DriverError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each placeholder in the code becomes a `?`, once per occurrence and in order; the same
+    /// text in a quoted name, a string or a comment, or inside a longer name, is not one.
+    #[test]
+    fn only_the_placeholders_of_the_code_are_bound_by_position() {
+        let bound = |sql: &str, count: usize| positional(sql, count).unwrap();
+        assert_eq!(
+            bound("select @spelaion_p2, @spelaion_p1 + @spelaion_p2", 2),
+            ("select ?, ? + ?".to_string(), vec![1, 0, 1])
+        );
+        assert_eq!(
+            bound("lower(@spelaion_p1)", 1),
+            ("lower(?)".into(), vec![0])
+        );
+        let untouched = "select `a@spelaion_p1`, `x``@spelaion_p1 ?`, '@spelaion_p1 ?', \
+                         \"@spelaion_p1\", 'it''s @spelaion_p1' /* @spelaion_p1 ? */ \
+                         from t -- @spelaion_p1 ?";
+        assert_eq!(bound(untouched, 1), (untouched.to_string(), vec![]));
+        assert_eq!(
+            bound("select `ñ@spelaion_p1` = @spelaion_p1, `?`", 1),
+            ("select `ñ@spelaion_p1` = ?, `?`".into(), vec![0])
+        );
+        for longer in [
+            "@spelaion_p1x",
+            "@spelaion_p1_",
+            "@@spelaion_p1",
+            "a@spelaion_p1",
+            "@spelaion_p",
+            "@spelaion_p1ñ",
+        ] {
+            assert_eq!(bound(longer, 1), (longer.to_string(), vec![]), "{longer}");
+        }
+        for refused in [
+            "select @spelaion_p2",
+            "select @spelaion_p0",
+            "select @spelaion_p10",
+            "select @spelaion_p99999999999999999999999",
+            "select @spelaion_p1, ?",
+        ] {
+            assert!(positional(refused, 1).is_err(), "{refused}");
+        }
+    }
 
     #[test]
     fn only_a_bare_release_and_commit_looks_like_starrocks() {
