@@ -76,6 +76,12 @@ async fn tidb_browses_follows_transactions_and_cancels() {
         let child = conn.describe_table(&db, "child").await?;
         assert_eq!(child.primary_key, ["id"]);
         assert_eq!(child.foreign_keys.len(), 1);
+        // Every table at once is each table on its own.
+        let tables = conn.describe_tables(&db).await?.expect("a batched read");
+        assert_eq!(tables.len(), 2);
+        for table in &tables {
+            assert_eq!(*table, conn.describe_table(&db, &table.object.name).await?);
+        }
         let keys = conn.list_referencing_keys(&db, "parent").await?;
         assert!(
             keys.iter()

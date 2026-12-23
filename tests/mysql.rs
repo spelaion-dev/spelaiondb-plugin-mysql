@@ -742,6 +742,85 @@ async fn introspection_lists_tables_columns_keys_and_indexes() {
     }
 }
 
+/// Every table of a schema in one table's catalog queries (SpelaionDB's SDB-220) is each table
+/// exactly as `describe_table` describes it: composite and self-referencing keys, unique, check
+/// and index names that several tables share, defaults, comments, a table with no keys and
+/// names that need quoting. Views (and MariaDB's sequences) are not tables.
+#[tokio::test]
+async fn describe_tables_is_describe_table_for_every_table() {
+    for server in servers() {
+        let conn = server.connect().await;
+        let mut ddl = vec![
+            "drop view if exists batched_view",
+            "drop table if exists `batched ``lines```, batched_customer, batched_lonely",
+            "create table batched_customer (id int primary key, email varchar(80) not null \
+             default 'x' comment 'where we write', referrer int, age int default 18, \
+             unique key shared (email), key by_age (age desc, email), \
+             constraint batched_referrer foreign key (referrer) references batched_customer (id), \
+             constraint batched_age check (age >= 0)) comment 'customers'",
+            "create table `batched ``lines``` (order_id bigint, n int, `the ``customer``` int, \
+             total decimal(12,2), primary key (order_id, n), \
+             unique key shared (`the ``customer```, n), \
+             constraint batched_line_customer foreign key (`the ``customer```) \
+             references batched_customer (id), \
+             constraint batched_total check (total >= 0))",
+            "create table batched_lonely (note text)",
+            "create view batched_view as select id from batched_customer",
+        ];
+        if server.label == "mariadb" {
+            ddl.push("create or replace sequence batched_seq");
+        }
+        for sql in ddl {
+            run(&*conn, sql)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {sql}: {e}", server.label));
+        }
+        let all = conn.describe_tables("spelaion").await.unwrap();
+        let all = all.expect("every table at once");
+        // Other tests make tables in the same database meanwhile.
+        let batched: Vec<_> = all
+            .iter()
+            .filter(|t| t.object.name.starts_with("batched"))
+            .collect();
+        let names: Vec<_> = batched.iter().map(|t| t.object.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["batched `lines`", "batched_customer", "batched_lonely"],
+            "{}",
+            server.label
+        );
+        for table in &batched {
+            let one = conn.describe_table("spelaion", &table.object.name).await;
+            assert_eq!(**table, one.unwrap(), "{}", server.label);
+        }
+        let (lines, customer, lonely) = (batched[0], batched[1], batched[2]);
+        assert_eq!(lines.primary_key, ["order_id", "n"]);
+        assert_eq!(lines.foreign_keys[0].columns, ["the `customer`"]);
+        assert_eq!((lines.constraints.len(), lines.indexes.len()), (3, 2));
+        assert_eq!(customer.object.comment.as_deref(), Some("customers"));
+        assert_eq!(
+            customer.foreign_keys[0].referenced_table,
+            customer.object.name
+        );
+        assert!(lonely.primary_key.is_empty() && lonely.constraints.is_empty());
+        // A schema that is not there has no tables, which is not "no batched read".
+        assert_eq!(
+            conn.describe_tables("no_such_schema_here").await.unwrap(),
+            Some(vec![])
+        );
+        run(&*conn, "drop view batched_view").await.unwrap();
+        run(
+            &*conn,
+            "drop table `batched ``lines```, batched_customer, batched_lonely",
+        )
+        .await
+        .unwrap();
+        if server.label == "mariadb" {
+            run(&*conn, "drop sequence batched_seq").await.unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn explorer_lists_routines_triggers_events_and_accounts() {
     for server in servers() {

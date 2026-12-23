@@ -165,6 +165,12 @@ async fn greptimedb_is_browsed_and_its_rows_are_keyed_by_their_time_index() {
                 .primary_key
                 .is_empty()
         );
+        // Every table at once is each table on its own.
+        let tables = conn.describe_tables(&db).await?.expect("a batched read");
+        assert_eq!(tables.len(), 3);
+        for table in &tables {
+            assert_eq!(*table, conn.describe_table(&db, &table.object.name).await?);
+        }
         Ok::<(), DriverError>(())
     }
     .await;

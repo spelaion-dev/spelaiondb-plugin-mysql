@@ -89,6 +89,12 @@ async fn starrocks_is_browsed_keyed_and_cancelled_and_refuses_what_it_cannot_pre
                 info.primary_key
             );
         }
+        // Every table at once is each table on its own.
+        let tables = conn.describe_tables(&db).await?.expect("a batched read");
+        assert_eq!(tables.len(), 3);
+        for table in &tables {
+            assert_eq!(*table, conn.describe_table(&db, &table.object.name).await?);
+        }
         assert!(conn.relation_definition(&db, "v").await?.contains("VIEW"));
         conn.list_server_objects().await?;
 
