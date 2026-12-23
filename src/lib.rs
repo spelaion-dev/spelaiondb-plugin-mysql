@@ -1080,6 +1080,12 @@ impl Connection for MysqlConnection {
         introspect::describe_table(self, self.flavor, self.server, schema, name).await
     }
 
+    async fn describe_tables(&self, schema: &str) -> Result<Option<Vec<TableInfo>>> {
+        introspect::describe_tables(self, self.flavor, self.server, schema)
+            .await
+            .map(Some)
+    }
+
     async fn list_columns(&self, schema: &str) -> Result<Vec<SchemaColumn>> {
         introspect::list_columns(self, schema).await
     }

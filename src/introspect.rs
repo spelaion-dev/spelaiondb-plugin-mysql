@@ -1,12 +1,17 @@
 //! MySQL/MariaDB catalog (`information_schema`) for the explorer, autocompletion and the MCP
 //! server. In MySQL a "schema" is a database.
 
+use std::collections::HashMap;
+
 use spelaion_driver_api::{
     ColumnInfo, ConstraintInfo, ConstraintKind, DriverError, ForeignKeyInfo, IndexInfo, LikeFilter,
     ObjectInfo, ObjectKind, ReferencingKey, Result, SchemaColumn, SchemaInfo, TableInfo,
 };
 
 use crate::{Flavor, MysqlConnection, Server};
+
+/// A row of the catalog, as text.
+type Row = Vec<Option<String>>;
 
 const SYSTEM_SCHEMAS: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
 
@@ -137,27 +142,14 @@ const TIME_INDEX: &str = "TIME INDEX";
 /// append-only table (`append_mode = 'true'`) keeps every row, even equal ones, so nothing
 /// identifies one and it has no key (pages and edits then refuse it, as on a table without a
 /// primary key).
-async fn greptime_row_key(
-    conn: &MysqlConnection,
-    schema: &str,
-    name: &str,
+fn greptime_row_key(
+    options: &[Row],
     mut primary_key: Vec<String>,
     indexes: &[(String, bool, Vec<String>)],
-) -> Result<Vec<String>> {
+) -> Vec<String> {
     // `ttl=7days append_mode=true compaction.type=twcs`, as GreptimeDB 1.3 writes it.
-    let options = conn
-        .rows(
-            "select create_options from information_schema.tables \
-             where table_schema = ? and table_name = ?",
-            vec![schema.to_string(), name.to_string()],
-        )
-        .await?;
-    let append_only = options
-        .first()
-        .and_then(|row| row.first().cloned().flatten())
-        .is_some_and(|options| is_append_only(&options));
-    if append_only {
-        return Ok(Vec::new());
+    if options.iter().any(|row| is_append_only(&text(row, 0))) {
+        return Vec::new();
     }
     if let Some((_, _, time)) = indexes.iter().find(|(index, _, _)| index == TIME_INDEX) {
         for column in time {
@@ -166,7 +158,7 @@ async fn greptime_row_key(
             }
         }
     }
-    Ok(primary_key)
+    primary_key
 }
 
 /// A StarRocks table's primary key: the columns whose `column_key` (the seventh value of a row
@@ -194,24 +186,235 @@ pub(crate) async fn describe_table(
     schema: &str,
     name: &str,
 ) -> Result<TableInfo> {
-    let params = || vec![schema.to_string(), name.to_string()];
-    let object = conn
-        .rows(&format!("{OBJECTS_SQL} and table_name = ?"), params())
+    describe(conn, flavor, server, schema, Some(name))
         .await?
-        .first()
-        .map(|row| object(row))
-        .ok_or_else(|| DriverError::Other(format!("{schema}.{name} does not exist")))?;
+        .pop()
+        .ok_or_else(|| DriverError::Other(format!("{schema}.{name} does not exist")))
+}
 
-    let column_rows = conn
+/// Every table of `schema`, views left out, ordered by name, in as many catalog queries as one
+/// table takes (SpelaionDB's SDB-220): the same queries without the table's name, so each is
+/// exactly what [`describe_table`] says of it.
+pub(crate) async fn describe_tables(
+    conn: &MysqlConnection,
+    flavor: Flavor,
+    server: Server,
+    schema: &str,
+) -> Result<Vec<TableInfo>> {
+    describe(conn, flavor, server, schema, None).await
+}
+
+/// The rows of a catalog query over a schema or one of its tables, by table.
+struct ByTable {
+    /// The query was of one table: every row is of it, however the catalog writes its name
+    /// (`lower_case_table_names`).
+    one: bool,
+    rows: HashMap<String, Vec<Row>>,
+}
+
+impl ByTable {
+    /// `rows` start with their table's name, which is left out. Their order is kept.
+    fn new(one: bool, rows: Vec<Row>) -> Self {
+        let mut tables: HashMap<String, Vec<Row>> = HashMap::new();
+        for mut row in rows {
+            let table = text(&row, 0);
+            let key = if one { String::new() } else { table };
+            row.drain(..1);
+            tables.entry(key).or_default().push(row);
+        }
+        ByTable { one, rows: tables }
+    }
+
+    fn take(&mut self, table: &str) -> Vec<Row> {
+        let key = if self.one { "" } else { table };
+        self.rows.remove(key).unwrap_or_default()
+    }
+}
+
+/// What the catalog says of one table, each in the order of its query.
+struct TableRows {
+    columns: Vec<Row>,
+    indexes: Vec<Row>,
+    foreign_keys: Vec<Row>,
+    constraints: Vec<Row>,
+    /// GreptimeDB's `create_options`; empty on the others.
+    options: Vec<Row>,
+}
+
+/// The table or view `name` of `schema`, or every table of it.
+async fn describe(
+    conn: &MysqlConnection,
+    flavor: Flavor,
+    server: Server,
+    schema: &str,
+    name: Option<&str>,
+) -> Result<Vec<TableInfo>> {
+    let params = || {
+        let mut params = vec![schema.to_string()];
+        params.extend(name.map(str::to_string));
+        params
+    };
+    let one = name.is_some();
+    let narrow = if one { " and table_name = ?" } else { "" };
+    let mut objects: Vec<ObjectInfo> = conn
         .rows(
-            "select column_name, column_type, is_nullable, column_default, column_comment, extra,
-                    column_key
-             from information_schema.columns
-             where table_schema = ? and table_name = ?
-             order by ordinal_position",
+            &format!("{OBJECTS_SQL}{narrow} order by table_name"),
+            params(),
+        )
+        .await?
+        .iter()
+        .map(|row| object(row))
+        .collect();
+    if !one {
+        objects.retain(|object| object.kind == ObjectKind::Table);
+    }
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let columns = conn
+        .rows(
+            &format!(
+                "select table_name, column_name, column_type, is_nullable, column_default,
+                        column_comment, extra, column_key
+                 from information_schema.columns
+                 where table_schema = ?{narrow}
+                 order by table_name, ordinal_position"
+            ),
             params(),
         )
         .await?;
+    // One row per indexed column, in order.
+    let indexes = conn
+        .rows(
+            &format!(
+                "select table_name, index_name, non_unique, column_name
+                 from information_schema.statistics
+                 where table_schema = ?{narrow}
+                 order by table_name, index_name = 'PRIMARY' desc, index_name, seq_in_index"
+            ),
+            params(),
+        )
+        .await?;
+    let foreign_keys = conn
+        .rows(
+            &format!(
+                "select table_name, constraint_name, column_name, referenced_table_schema,
+                        referenced_table_name, referenced_column_name
+                 from information_schema.key_column_usage
+                 where table_schema = ?{narrow} and referenced_table_name is not null
+                 order by table_name, constraint_name, ordinal_position"
+            ),
+            params(),
+        )
+        .await?;
+    let constraints = constraint_rows(conn, flavor, params(), one).await?;
+    let options = match server {
+        Server::Greptime(_) => {
+            conn.rows(
+                &format!(
+                    "select table_name, create_options from information_schema.tables \
+                     where table_schema = ?{narrow}"
+                ),
+                params(),
+            )
+            .await?
+        }
+        Server::StarRocks | Server::Mysql => Vec::new(),
+    };
+
+    let mut columns = ByTable::new(one, columns);
+    let mut indexes = ByTable::new(one, indexes);
+    let mut foreign_keys = ByTable::new(one, foreign_keys);
+    let mut constraints = ByTable::new(one, constraints);
+    let mut options = ByTable::new(one, options);
+    Ok(objects
+        .into_iter()
+        .map(|object| {
+            let rows = TableRows {
+                columns: columns.take(&object.name),
+                indexes: indexes.take(&object.name),
+                foreign_keys: foreign_keys.take(&object.name),
+                constraints: constraints.take(&object.name),
+                options: options.take(&object.name),
+            };
+            let name = name.unwrap_or(&object.name).to_string();
+            table_info(flavor, server, object, &name, rows)
+        })
+        .collect())
+}
+
+/// The rows of the keys and CHECK constraints of a schema's tables (`params`: the schema, and
+/// the table when it is `one`).
+async fn constraint_rows(
+    conn: &MysqlConnection,
+    flavor: Flavor,
+    params: Vec<String>,
+    one: bool,
+) -> Result<Vec<Row>> {
+    let narrow = if one { " and tc.table_name = ?" } else { "" };
+    // Check constraints: MySQL names them per schema, MariaDB per table.
+    let same_table = match flavor {
+        Flavor::Mariadb => " and cc.table_name = tc.table_name",
+        Flavor::Mysql => "",
+    };
+    let rows = conn
+        .rows(
+            &format!(
+                "select tc.table_name, tc.constraint_name, tc.constraint_type, k.column_name,
+                        cc.check_clause
+                 from information_schema.table_constraints tc
+                 left join information_schema.key_column_usage k
+                   on k.constraint_schema = tc.constraint_schema and k.table_name = tc.table_name
+                  and k.constraint_name = tc.constraint_name
+                 left join information_schema.check_constraints cc
+                   on cc.constraint_schema = tc.constraint_schema
+                  and cc.constraint_name = tc.constraint_name{same_table}
+                 where tc.table_schema = ?{narrow}
+                   and tc.constraint_type in ('PRIMARY KEY', 'UNIQUE', 'CHECK')
+                 order by tc.table_name, tc.constraint_type <> 'PRIMARY KEY', tc.constraint_name,
+                          k.ordinal_position"
+            ),
+            params.clone(),
+        )
+        .await;
+    match rows {
+        Ok(rows) => Ok(rows),
+        // Only a server without the CHECK catalog is read without CHECK constraints: a
+        // permission error, or any other, is not hidden. Such a server has no CHECK
+        // constraints to show.
+        Err(error) if missing_catalog_table(&error, "check_constraints") => {
+            conn.rows(
+                &format!(
+                    "select tc.table_name, tc.constraint_name, tc.constraint_type, k.column_name,
+                            null
+                     from information_schema.table_constraints tc
+                     left join information_schema.key_column_usage k
+                       on k.constraint_schema = tc.constraint_schema
+                      and k.table_name = tc.table_name
+                      and k.constraint_name = tc.constraint_name
+                     where tc.table_schema = ?{narrow}
+                       and tc.constraint_type in ('PRIMARY KEY', 'UNIQUE')
+                     order by tc.table_name, tc.constraint_type <> 'PRIMARY KEY',
+                              tc.constraint_name, k.ordinal_position"
+                ),
+                params,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A table from its rows. `name` is how its indexes' statements write it.
+fn table_info(
+    flavor: Flavor,
+    server: Server,
+    object: ObjectInfo,
+    name: &str,
+    rows: TableRows,
+) -> TableInfo {
+    let column_rows = rows.columns;
     let columns = column_rows
         .iter()
         .map(|row| {
@@ -230,18 +433,8 @@ pub(crate) async fn describe_table(
         })
         .collect();
 
-    // One row per indexed column, in order.
-    let index_rows = conn
-        .rows(
-            "select index_name, non_unique, column_name
-             from information_schema.statistics
-             where table_schema = ? and table_name = ?
-             order by index_name = 'PRIMARY' desc, index_name, seq_in_index",
-            params(),
-        )
-        .await?;
     let mut indexes: Vec<(String, bool, Vec<String>)> = Vec::new();
-    for row in &index_rows {
+    for row in &rows.indexes {
         let index = text(row, 0);
         let column = text(row, 2);
         match indexes.last_mut() {
@@ -260,7 +453,7 @@ pub(crate) async fn describe_table(
         // the key at different times): a page or an edit by the key alone would reach every one.
         // Only on GreptimeDB: on MySQL an index of that name is any index, unique or not.
         Server::Greptime(_) => {
-            primary_key = greptime_row_key(conn, schema, name, primary_key, &indexes).await?;
+            primary_key = greptime_row_key(&rows.options, primary_key, &indexes);
         }
         // StarRocks lists no index in `statistics`: only a primary key table's columns say `PRI`,
         // its key columns being its first ones, in key order. Only on StarRocks: MySQL also says
@@ -296,18 +489,8 @@ pub(crate) async fn describe_table(
         })
         .collect();
 
-    let fk_rows = conn
-        .rows(
-            "select constraint_name, column_name, referenced_table_schema,
-                    referenced_table_name, referenced_column_name
-             from information_schema.key_column_usage
-             where table_schema = ? and table_name = ? and referenced_table_name is not null
-             order by constraint_name, ordinal_position",
-            params(),
-        )
-        .await?;
     let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
-    for row in &fk_rows {
+    for row in &rows.foreign_keys {
         let constraint = text(row, 0);
         match foreign_keys.last_mut() {
             Some(fk) if fk.name == constraint => {
@@ -324,56 +507,8 @@ pub(crate) async fn describe_table(
         }
     }
 
-    // Check constraints: MySQL names them per schema, MariaDB per table.
-    let same_table = match flavor {
-        Flavor::Mariadb => " and cc.table_name = tc.table_name",
-        Flavor::Mysql => "",
-    };
-    let constraint_rows = conn
-        .rows(
-            &format!(
-                "select tc.constraint_name, tc.constraint_type, k.column_name, cc.check_clause
-                 from information_schema.table_constraints tc
-                 left join information_schema.key_column_usage k
-                   on k.constraint_schema = tc.constraint_schema and k.table_name = tc.table_name
-                  and k.constraint_name = tc.constraint_name
-                 left join information_schema.check_constraints cc
-                   on cc.constraint_schema = tc.constraint_schema
-                  and cc.constraint_name = tc.constraint_name{same_table}
-                 where tc.table_schema = ? and tc.table_name = ?
-                   and tc.constraint_type in ('PRIMARY KEY', 'UNIQUE', 'CHECK')
-                 order by tc.constraint_type <> 'PRIMARY KEY', tc.constraint_name,
-                          k.ordinal_position"
-            ),
-            params(),
-        )
-        .await;
-    let constraint_rows = match constraint_rows {
-        Ok(rows) => rows,
-        Err(error) => {
-            // Only a server without the CHECK catalog is read without CHECK constraints: a
-            // permission error, or any other, is not hidden. Such a server has no CHECK
-            // constraints to show.
-            if !missing_catalog_table(&error, "check_constraints") {
-                return Err(error);
-            }
-            conn.rows(
-                "select tc.constraint_name, tc.constraint_type, k.column_name, null
-                 from information_schema.table_constraints tc
-                 left join information_schema.key_column_usage k
-                   on k.constraint_schema = tc.constraint_schema and k.table_name = tc.table_name
-                  and k.constraint_name = tc.constraint_name
-                 where tc.table_schema = ? and tc.table_name = ?
-                   and tc.constraint_type in ('PRIMARY KEY', 'UNIQUE')
-                 order by tc.constraint_type <> 'PRIMARY KEY', tc.constraint_name,
-                          k.ordinal_position",
-                params(),
-            )
-            .await?
-        }
-    };
     let mut constraints: Vec<ConstraintInfo> = Vec::new();
-    for row in &constraint_rows {
+    for row in &rows.constraints {
         let constraint = text(row, 0);
         let kind = match text(row, 1).as_str() {
             "PRIMARY KEY" => ConstraintKind::PrimaryKey,
@@ -408,14 +543,14 @@ pub(crate) async fn describe_table(
         }
     }
 
-    Ok(TableInfo {
+    TableInfo {
         object,
         columns,
         primary_key,
         indexes,
         foreign_keys,
         constraints,
-    })
+    }
 }
 
 /// The foreign keys pointing to `schema.name`, from any database of the server.

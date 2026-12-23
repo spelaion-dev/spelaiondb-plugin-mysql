@@ -22,6 +22,9 @@ says only what is different in this repository.
   statement never starts, a running one is killed again until it ends, and the actor starts
   nothing while a `KILL` is on its way, so it never reaches a later statement. `tests/cancel.rs`
   cancels before, at and during a statement's start on both servers, each bounded to 10 s.
+  `describe_tables` (SpelaionDB's SDB-220) is every table of a schema in the catalog queries of
+  one: both go through `introspect::describe`, with or without the table's name, so the two
+  cannot differ (`tests/mysql.rs` compares them, and so does SpelaionDB's conformance set).
 - `src/bin/spelaiondb-plugin-mysql.rs`: the program. It hands the two drivers to
   `spelaion_plugin_sdk::run` and nothing else.
 - `tests/mysql.rs`: the type zoo, which compares every type with the server's text, on both
