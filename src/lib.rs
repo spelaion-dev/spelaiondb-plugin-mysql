@@ -1150,16 +1150,26 @@ pub(crate) fn map_error(e: mysql_async::Error) -> DriverError {
             hint: None,
             position: None,
         },
-        other => {
-            let mut message = other.to_string();
-            let mut source = std::error::Error::source(&other);
-            while let Some(cause) = source {
-                message = format!("{message}: {cause}");
-                source = cause.source();
-            }
-            DriverError::Connection(message)
-        }
+        // Both the error and the one inside it start with "Input/output error": the inner says it.
+        mysql_async::Error::Io(e) => DriverError::Connection(with_causes(&e)),
+        other => DriverError::Connection(with_causes(&other)),
     }
+}
+
+/// The error's text followed by its causes, each once: most of `mysql_async`'s errors already
+/// say theirs.
+fn with_causes(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
 }
 
 /// Like [`map_error`], and syntax errors get a position: MySQL only says
