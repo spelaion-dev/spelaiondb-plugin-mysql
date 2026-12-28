@@ -33,7 +33,8 @@ says only what is different in this repository.
 - `tests/mysql.rs`: the type zoo, which compares every type with the server's text, on both
   servers (`tests/snapshots`). A new type is added there first. `tests/conformance.rs`:
   SpelaionDB's conformance set against this program for each engine, and `plugin.toml`
-  checked against what the program says of itself.
+  checked against what the program says of itself. `tests/lost.rs`: a connection lost while a
+  statement runs, against a server of a few packets written there, so it runs without one.
 - `vendor/mysql_async`: mysql_async patched so `verify-ca` skips the name check. **Read its
   `PATCHED.md` before upgrading.** It is under `.github/CODEOWNERS`.
 - `testing/compose.yaml`, `testing/gen-keys.sh` and `ci/services.sh`: the test servers
