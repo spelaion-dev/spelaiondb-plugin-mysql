@@ -1,0 +1,5 @@
+# On Windows the program carries the Visual C++ runtime inside it. A new Windows does not have
+# those DLLs, and without them the program does not start (SDB-803). A `RUSTFLAGS` variable would
+# replace this: `tests/windows_runtime.rs` fails if the runtime is not in.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
