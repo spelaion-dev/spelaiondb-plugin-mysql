@@ -79,7 +79,7 @@ fn bound(server: Server, method: &str, description: Option<String>) -> Option<St
     let description = description?;
     match server {
         Server::Greptime(_) => return Some(description),
-        Server::Mysql | Server::StarRocks => {}
+        Server::Mysql | Server::Tidb | Server::StarRocks => {}
     }
     if method.starts_with("RANGE") {
         Some(format!("VALUES LESS THAN ({description})"))
@@ -117,7 +117,7 @@ pub(crate) async fn partitions(
     match server {
         // GreptimeDB lists a table that is not partitioned as one partition with no expression.
         Server::Greptime(_) if opt(first, 2).is_none() => return Ok(None),
-        Server::Greptime(_) | Server::Mysql | Server::StarRocks => {}
+        Server::Greptime(_) | Server::Mysql | Server::Tidb | Server::StarRocks => {}
     }
     let method = text(first, 1);
     let mut partitions: Vec<PartitionInfo> = Vec::new();

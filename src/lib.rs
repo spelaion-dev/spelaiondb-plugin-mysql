@@ -173,7 +173,15 @@ impl Driver for MysqlDriver {
         // know).
         let target = match server {
             Server::Greptime(id) => cancel::CancelTarget::Greptime(id),
-            Server::Mysql | Server::StarRocks => cancel::CancelTarget::Mysql(conn.id()),
+            Server::Mysql | Server::Tidb | Server::StarRocks => {
+                cancel::CancelTarget::Mysql(conn.id())
+            }
+        };
+        // GreptimeDB's process ids name their server, and TiDB's servers share their numbers and
+        // pass a `KILL` on to the one it is for.
+        let identity = match server {
+            Server::Greptime(_) | Server::Tidb => None,
+            Server::Mysql | Server::StarRocks => cancel::Identity::read(&mut conn).await,
         };
         // An import's prepared INSERT and a data search's bound value. GreptimeDB's prepared
         // inserts do not convert the text every value is bound as ("Expected type: Float64,
@@ -182,11 +190,11 @@ impl Driver for MysqlDriver {
         // in the prepared statement protocol yet", 1295). What a server cannot do is refused, not
         // half done or sent.
         let (prepares_writes, bound_reads) = match server {
-            Server::Mysql => (true, Some(BoundReads::UserVariables)),
+            Server::Mysql | Server::Tidb => (true, Some(BoundReads::UserVariables)),
             Server::Greptime(_) => (false, Some(BoundReads::Prepared)),
             Server::StarRocks => (false, None),
         };
-        let canceller = cancel::Canceller::new(opts, timeout, target);
+        let canceller = cancel::Canceller::new(opts, timeout, target, identity);
         let (requests, receiver) = mpsc::channel(8);
         tokio::spawn(actor(
             conn,
@@ -690,7 +698,7 @@ async fn complete(
     // however it starts (`WITH … DELETE`, `SELECT … INTO`), or that writes and gives one
     // (`INSERT … RETURNING`), did what it says: "cancelled" would have the person run it again
     // (SDB-856).
-    if killed() && answered.columns && !reports_row_count(sql) {
+    if killed() && answered.columns && !reports_row_count(sql) && !analyzes_a_write(sql) {
         send(Err(DriverError::Cancelled)).await;
         return ExecutionOutcome::Complete;
     }
@@ -793,6 +801,17 @@ fn reports_row_count(sql: &str) -> bool {
     COUNTED.iter().any(|k| first.eq_ignore_ascii_case(k))
 }
 
+/// MariaDB's `ANALYZE UPDATE …` does the write, and gives its plan as rows.
+fn analyzes_a_write(sql: &str) -> bool {
+    const WRITES: &[&str] = &["insert", "update", "delete", "replace"];
+    // `ANALYZE FORMAT = JSON UPDATE`, at the longest.
+    dialect::first_word(sql).eq_ignore_ascii_case("analyze")
+        && sql
+            .split_whitespace()
+            .take(6)
+            .any(|word| WRITES.iter().any(|w| word.eq_ignore_ascii_case(w)))
+}
+
 /// A prepared statement takes at most 65,535 placeholders.
 const MAX_PLACEHOLDERS: usize = 65_535;
 /// Rows per INSERT of an import.
@@ -831,6 +850,8 @@ pub(crate) enum Server {
     Mysql,
     /// GreptimeDB, with its `connection_id()`: it cancels, and keys its rows, its own way.
     Greptime(u32),
+    /// TiDB: it cancels its own way.
+    Tidb,
     /// StarRocks: it says it is MySQL, prepares no writes and lists its keys only in
     /// `information_schema.columns`.
     StarRocks,
@@ -849,6 +870,9 @@ impl Server {
         {
             Ok(Some((Some(version), Some(id)))) if is_greptime(&version) => {
                 return Server::Greptime(id);
+            }
+            Ok(Some((Some(version), _))) if version.to_ascii_lowercase().contains("-tidb-") => {
+                return Server::Tidb;
             }
             Ok(_) | Err(_) => {}
         }
