@@ -166,7 +166,7 @@ impl Driver for MysqlDriver {
         }
         .map_err(map_error)?;
         let mut conn = conn;
-        let server = Server::read(&mut conn).await;
+        let (server, answered_id) = Server::read(&mut conn).await;
         // GreptimeDB's handshake gives another number than its `connection_id()`, which its
         // process ids end with. Every other server keeps the handshake's id, exactly as before (a
         // proxy may answer `connection_id()` with a server's id that its own `KILL` does not
@@ -178,9 +178,13 @@ impl Driver for MysqlDriver {
             }
         };
         // GreptimeDB's process ids name their server, and TiDB's servers share their numbers and
-        // pass a `KILL` on to the one it is for.
+        // pass a `KILL` on to the one it is for. A proxy that numbers its connections itself
+        // answers with the number of the server it asked, not with the handshake's: it knows whom
+        // its own numbers are for, and may ask another server each time.
+        let proxied = answered_id.is_some_and(|id| id as u32 != conn.id());
         let identity = match server {
             Server::Greptime(_) | Server::Tidb => None,
+            Server::Mysql | Server::StarRocks if proxied => None,
             Server::Mysql | Server::StarRocks => cancel::Identity::read(&mut conn).await,
         };
         // An import's prepared INSERT and a data search's bound value. GreptimeDB's prepared
@@ -801,13 +805,16 @@ fn reports_row_count(sql: &str) -> bool {
     COUNTED.iter().any(|k| first.eq_ignore_ascii_case(k))
 }
 
-/// MariaDB's `ANALYZE UPDATE …` does the write, and gives its plan as rows.
+/// MariaDB's `ANALYZE UPDATE …` and MySQL's `EXPLAIN ANALYZE UPDATE …` do the write, and give its
+/// plan as rows.
 fn analyzes_a_write(sql: &str) -> bool {
     const WRITES: &[&str] = &["insert", "update", "delete", "replace"];
     // `ANALYZE FORMAT = JSON UPDATE`, at the longest.
-    dialect::first_word(sql).eq_ignore_ascii_case("analyze")
+    let first = dialect::first_word(sql);
+    (first.eq_ignore_ascii_case("analyze") || first.eq_ignore_ascii_case("explain"))
         && sql
             .split_whitespace()
+            .skip_while(|word| !word.eq_ignore_ascii_case("analyze"))
             .take(6)
             .any(|word| WRITES.iter().any(|w| word.eq_ignore_ascii_case(w)))
 }
@@ -862,20 +869,27 @@ impl Server {
     /// its release and commit as its comment (`3.4.5-1207fa7`): a comment of that shape is
     /// checked against `current_version()`, StarRocks's own function, so MySQL is never asked
     /// it. A server that does not answer is taken for MySQL. The comment is asked apart:
-    /// GreptimeDB refuses `@@version_comment` ("has no type information").
-    async fn read(conn: &mut Conn) -> Server {
-        match conn
-            .query_first::<(Option<String>, Option<u32>), _>("select version(), connection_id()")
+    /// GreptimeDB refuses `@@version_comment` ("has no type information"). Also the number that
+    /// the server gives the connection, if it says.
+    async fn read(conn: &mut Conn) -> (Server, Option<u64>) {
+        let (version, id) = conn
+            .query_first::<(Option<String>, Option<u64>), _>("select version(), connection_id()")
             .await
-        {
-            Ok(Some((Some(version), Some(id)))) if is_greptime(&version) => {
-                return Server::Greptime(id);
-            }
-            Ok(Some((Some(version), _))) if version.to_ascii_lowercase().contains("-tidb-") => {
-                return Server::Tidb;
-            }
-            Ok(_) | Err(_) => {}
-        }
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let version = version.unwrap_or_default();
+        let greptime = id.and_then(|id| u32::try_from(id).ok());
+        let server = match greptime {
+            Some(id) if is_greptime(&version) => Server::Greptime(id),
+            _ if version.to_ascii_lowercase().contains("-tidb-") => Server::Tidb,
+            _ => Server::by_comment(conn).await,
+        };
+        (server, id)
+    }
+
+    /// StarRocks, or MySQL and all that is taken for it.
+    async fn by_comment(conn: &mut Conn) -> Server {
         let comment = match conn
             .query_first::<Option<String>, _>("select @@version_comment")
             .await

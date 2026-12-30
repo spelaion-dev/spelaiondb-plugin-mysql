@@ -22,7 +22,8 @@
 //! - A `KILL` is sent only to the server that runs the statement ([`Identity`]). Behind a balancer,
 //!   or a name with several addresses, its connection may reach another server, where the same
 //!   number is someone else's: that connection is closed, and the next try opens a new one
-//!   (SDB-866).
+//!   (SDB-866). A proxy with connection numbers of its own (MaxScale, ProxySQL) takes a `KILL` of
+//!   them whichever server answers its questions: there every `KILL` is sent.
 //! - A `KILL` with no answer holds the next statement back for [`KILL_ANSWERS_IN`] and no more.
 //!
 //! MySQL ends `SLEEP()` with 1 instead of an error when it is killed: a read that got a `KILL`
@@ -82,13 +83,18 @@ pub(crate) struct Identity(Vec<(String, String)>);
 impl Identity {
     /// `None` when the server does not say.
     pub(crate) async fn read(conn: &mut Conn) -> Option<Identity> {
-        let mut said: Vec<(String, String)> = conn
+        let rows: Vec<mysql_async::Row> = conn
             .query(
                 "show global variables where variable_name in \
                  ('server_uuid', 'server_uid', 'hostname', 'port', 'server_id')",
             )
             .await
             .ok()?;
+        let text = |row: &mysql_async::Row, at| row.get_opt::<String, _>(at)?.ok();
+        let mut said: Vec<(String, String)> = rows
+            .iter()
+            .filter_map(|row| Some((text(row, 0)?, text(row, 1)?)))
+            .collect();
         said.sort();
         (!said.is_empty()).then_some(Identity(said))
     }
@@ -123,7 +129,7 @@ pub(crate) struct Canceller {
     timeout: Duration,
     target: CancelTarget,
     /// The server the statements run on. `None` when it does not say, or when its numbers are not
-    /// another server's too: every `KILL` is sent then.
+    /// another server's too (TiDB, GreptimeDB, a proxy's own): every `KILL` is sent then.
     server: Option<Identity>,
 }
 
