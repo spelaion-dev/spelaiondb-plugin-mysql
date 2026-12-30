@@ -203,26 +203,31 @@ enum Stuck {
     KillsStopNothing,
     /// Closes every new connection.
     TakesNoConnection,
+    /// Holds back what the first connection, the session's, sends.
+    HoldsTheStatement,
 }
 
-/// Connects through a local port that from then on is `stuck`, and counts what a cancel sends.
+/// Connects through a local port that is `stuck` while the flag it gives says so, and counts what
+/// a cancel sends.
 async fn through_a_port(
     driver: &MysqlDriver,
     host: String,
     port: u16,
     stuck: Stuck,
-) -> (Arc<dyn Connection>, Arc<AtomicUsize>) {
+) -> (Arc<dyn Connection>, Arc<AtomicUsize>, Arc<AtomicBool>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
     let local = listener.local_addr().unwrap().port();
-    let closed = Arc::new(AtomicBool::new(false));
+    let on = Arc::new(AtomicBool::new(false));
     let count = Arc::new(AtomicUsize::new(0));
-    let (is_closed, counted) = (closed.clone(), count.clone());
+    let (is_on, counted) = (on.clone(), count.clone());
     tokio::spawn(async move {
+        let mut sessions = true;
         loop {
             let (client, _) = listener.accept().await.unwrap();
-            if is_closed.load(Ordering::SeqCst) {
+            let session = std::mem::replace(&mut sessions, false);
+            if stuck == Stuck::TakesNoConnection && is_on.load(Ordering::SeqCst) {
                 counted.fetch_add(1, Ordering::SeqCst);
                 continue;
             }
@@ -232,16 +237,24 @@ async fn through_a_port(
             let (mut from_client, mut to_client) = client.into_split();
             let (mut from_server, mut to_server) = server.into_split();
             tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
-            let counted = counted.clone();
+            let (counted, is_on) = (counted.clone(), is_on.clone());
             tokio::spawn(async move {
                 let mut buffer = vec![0; 64 * 1024];
                 while let Ok(read @ 1..) = from_client.read(&mut buffer).await {
                     let sent = &mut buffer[..read];
+                    while session
+                        && stuck == Stuck::HoldsTheStatement
+                        && is_on.load(Ordering::SeqCst)
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                     let kill = b"KILL QUERY";
                     if let Some(at) = sent.windows(kill.len()).position(|w| w == kill) {
                         counted.fetch_add(1, Ordering::SeqCst);
-                        // As long as what it takes the place of.
-                        sent[at..at + kill.len()].copy_from_slice(b"SELECT 1 +");
+                        if stuck == Stuck::KillsStopNothing && is_on.load(Ordering::SeqCst) {
+                            // As long as what it takes the place of.
+                            sent[at..at + kill.len()].copy_from_slice(b"SELECT 1 +");
+                        }
                     }
                     if to_server.write_all(sent).await.is_err() {
                         return;
@@ -260,31 +273,28 @@ async fn through_a_port(
         ..Default::default()
     };
     let conn = driver.connect(&params).await.expect("connecting");
-    closed.store(stuck == Stuck::TakesNoConnection, Ordering::SeqCst);
-    (Arc::from(conn), count)
+    on.store(true, Ordering::SeqCst);
+    (Arc::from(conn), count, on)
 }
 
 /// SDB-852: a server that does not stop the statement, or takes no connection, was asked every
-/// 50 ms without end.
+/// 50 ms without end. SDB-856: then it was asked six times, and the statement ran to its end.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_server_that_does_not_stop_the_statement_is_asked_a_few_times() {
+async fn a_statement_the_first_kills_did_not_stop_is_asked_slowly_and_stopped_later() {
     let mut cases = tokio::task::JoinSet::new();
     for stuck in [Stuck::KillsStopNothing, Stuck::TakesNoConnection] {
         for (label, driver, host, port) in servers() {
             cases.spawn(async move {
-                let (conn, count) = through_a_port(&driver, host, port, stuck).await;
-                let cancel = conn.cancel_handle();
-                let task = tokio::spawn(run(conn.clone(), "select sleep(9)"));
+                let (conn, count, on) = through_a_port(&driver, host, port, stuck).await;
+                let task = tokio::spawn(run(conn.clone(), "select sleep(60)"));
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                cancel.cancel().await.unwrap();
-                tokio::time::sleep(Duration::from_secs(7)).await;
-                assert_eq!(count.load(Ordering::SeqCst), 6, "{label}: the first cancel");
-                // It gave up: cancelling again asks again.
-                cancel.cancel().await.unwrap();
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                assert!(count.load(Ordering::SeqCst) > 6, "{label}: the second one");
+                conn.cancel_handle().cancel().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(8500)).await;
+                let asked = count.load(Ordering::SeqCst);
+                assert!((4..=7).contains(&asked), "{label}: asked {asked} times");
+                on.store(false, Ordering::SeqCst);
+                cancelled(label, "once the server listens", task).await;
                 // The wait for the next try ends with the statement: it holds nothing back.
-                let _ = task.await;
                 let next = std::time::Instant::now();
                 assert_eq!(value(&conn, "select 42").await, "42", "{label}");
                 assert!(next.elapsed() < Duration::from_secs(1), "{label}");
@@ -293,5 +303,47 @@ async fn a_server_that_does_not_stop_the_statement_is_asked_a_few_times() {
     }
     while let Some(case) = cases.join_next().await {
         case.unwrap();
+    }
+}
+
+/// SDB-856: a write that every `KILL` came too early for was done, and said "cancelled": whoever
+/// ran it again had its rows twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_was_done_in_spite_of_its_cancel_says_so() {
+    for (label, driver, host, port) in servers() {
+        let (conn, count, on) = through_a_port(&driver, host, port, Stuck::HoldsTheStatement).await;
+        on.store(false, Ordering::SeqCst);
+        let table = format!("sdb856_{}", std::process::id());
+        let sql = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        run(conn.clone(), sql(format!("create table {table} (id int)")))
+            .await
+            .unwrap();
+        on.store(true, Ordering::SeqCst);
+        let insert = sql(format!("insert into {table} values (1), (2)"));
+        let task = tokio::spawn(run(conn.clone(), insert));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        conn.cancel_handle().cancel().await.unwrap();
+        // Between two tries: the next one is more than a second away.
+        while count.load(Ordering::SeqCst) < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        on.store(false, Ordering::SeqCst);
+        let events = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+        let rows = value(&conn, sql(format!("select count(*) from {table}"))).await;
+        run(conn.clone(), sql(format!("drop table {table}")))
+            .await
+            .unwrap();
+        assert_eq!(rows, "2", "{label}");
+        let events = events.unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(
+            matches!(
+                events.last(),
+                Some(ExecEvent::Done {
+                    rows_affected: Some(2)
+                })
+            ),
+            "{label}: {events:?}"
+        );
     }
 }

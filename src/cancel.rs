@@ -10,19 +10,20 @@
 //! it applies to every statement sent before it, queued or running.
 //! - A statement that has not started when its cancel arrives never starts: the actor checks
 //!   before it runs one, and answers that it was cancelled.
-//! - A statement that is running gets `KILL QUERY` again, a few times and further and further
-//!   apart ([`KILL_AGAIN_AFTER`]) while it has not ended, over one connection kept for that, so
-//!   a `KILL` that arrived before the statement reached the server is followed by one it sees.
-//!   A server that does not stop it, or that takes no connection, is then left alone until
-//!   someone cancels again (SDB-852).
+//! - A statement that is running gets `KILL QUERY` again, further and further apart
+//!   ([`KILL_AGAIN_AFTER`], then every [`THEN_EVERY`]) while it has not ended, over one connection
+//!   kept for that, so a `KILL` that arrived before the statement reached the server is followed
+//!   by one it sees. A server that does not stop it, or that takes no connection, is asked slowly
+//!   (SDB-852), and never given up: the statement would run to its end (SDB-856).
 //! - A cancel never reaches a statement sent after it. A `KILL` is sent only while a cancelled
 //!   statement is running, and while one is on its way the actor starts nothing (it waits in
 //!   [`Canceller::begin`]); the server forgets a `KILL QUERY` when its next statement starts.
 //! - A cancel with no statement in flight does nothing at all.
 //!
-//! MySQL ends `SLEEP()` with 1 instead of an error when it is killed: a statement that got a
-//! `KILL` while it ran ends as cancelled even when the server says it succeeded
-//! ([`Canceller::killed`]). Nothing is ever run again.
+//! MySQL ends `SLEEP()` with 1 instead of an error when it is killed: a read that got a `KILL`
+//! while it ran ends as cancelled even when the server says it succeeded
+//! ([`Canceller::killed`]). Any other statement that the server says it ended did what it says,
+//! whatever `KILL` was sent, and ends as done (SDB-856). Nothing is ever run again.
 
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -43,6 +44,15 @@ const KILL_AGAIN_AFTER: [Duration; 5] = [
     Duration::from_millis(1600),
     Duration::from_millis(3200),
 ];
+/// How often after those.
+const THEN_EVERY: Duration = Duration::from_secs(5);
+
+fn waits() -> impl Iterator<Item = Duration> {
+    KILL_AGAIN_AFTER
+        .into_iter()
+        .chain(std::iter::repeat(THEN_EVERY))
+}
+
 /// How often a cancel looks again at a statement that has not started.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 
@@ -170,14 +180,13 @@ impl Canceller {
         self.changed.notify_waiters();
     }
 
-    /// Kills the running cancelled statement until every cancelled statement has finished, or
-    /// the tries run out.
+    /// Kills the running cancelled statement until every cancelled statement has finished.
     async fn kill_until_done(self: Arc<Self>) {
         let mut admin: Option<Conn> = None;
         // The statement being killed, the waits left for it and when its next try is.
         let mut trying = None;
-        let mut waits = KILL_AGAIN_AFTER.into_iter();
-        let mut next = Some(Instant::now());
+        let mut left = waits();
+        let mut next = Instant::now();
         loop {
             let mut notified = pin!(self.changed.notified());
             notified.as_mut().enable();
@@ -190,21 +199,14 @@ impl Canceller {
                 let running = state.running.filter(|id| *id <= state.cancelled_up_to);
                 if running.is_some() && running != trying {
                     trying = running;
-                    waits = KILL_AGAIN_AFTER.into_iter();
-                    next = Some(Instant::now());
-                }
-                if running.is_some() && next.is_none() {
-                    // The next cancel starts another task.
-                    state.interrupter = false;
-                    break;
+                    left = waits();
+                    next = Instant::now();
                 }
                 running
             };
-            if let (Some(_), Some(at)) = (running, next)
-                && Instant::now() < at
-            {
+            if running.is_some() && Instant::now() < next {
                 // Whatever changes is looked at: the statement may have ended.
-                let _ = tokio::time::timeout_at(at, notified).await;
+                let _ = tokio::time::timeout_at(next, notified).await;
                 continue;
             }
             match (running, admin.as_mut()) {
@@ -212,7 +214,7 @@ impl Canceller {
                     // Connected first, without holding the actor back meanwhile.
                     admin = crate::open(self.opts.clone(), self.timeout).await.ok();
                     if admin.is_none() {
-                        next = waits.next().map(|wait| Instant::now() + wait);
+                        next = Instant::now() + left.next().unwrap_or(THEN_EVERY);
                     }
                 }
                 (Some(_), Some(conn)) => {
@@ -235,7 +237,7 @@ impl Canceller {
                         if sent.is_err() {
                             admin = None;
                         }
-                        next = waits.next().map(|wait| Instant::now() + wait);
+                        next = Instant::now() + left.next().unwrap_or(THEN_EVERY);
                     }
                 }
                 (None, _) => {
