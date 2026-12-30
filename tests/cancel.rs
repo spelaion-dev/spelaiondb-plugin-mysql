@@ -8,13 +8,15 @@
 //! password and database: `spelaion`); a server without its variable is skipped.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
 use spelaion_driver_api::{
-    ConnectParams, Connection, Driver, DriverError, ExecEvent, ExecOptions, Secret,
+    ConnectParams, Connection, Driver, DriverError, ExecEvent, ExecOptions, Secret, TlsMode,
 };
 use spelaion_driver_mysql::MysqlDriver;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A statement that runs for hours unless it is cancelled, and fails when it is.
 const SLOW: &str = "select count(*) from information_schema.columns a, \
@@ -191,5 +193,105 @@ async fn a_cancel_never_reaches_a_statement_sent_after_it() {
             started.elapsed() >= Duration::from_millis(900),
             "{label}: a late cancel reached the next statement"
         );
+    }
+}
+
+/// What the local port of [`through_a_port`] does with a cancel.
+#[derive(Clone, Copy, PartialEq)]
+enum Stuck {
+    /// Passes the `KILL QUERY` on as a harmless statement: accepted, and nothing stops.
+    KillsStopNothing,
+    /// Closes every new connection.
+    TakesNoConnection,
+}
+
+/// Connects through a local port that from then on is `stuck`, and counts what a cancel sends.
+async fn through_a_port(
+    driver: &MysqlDriver,
+    host: String,
+    port: u16,
+    stuck: Stuck,
+) -> (Arc<dyn Connection>, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let local = listener.local_addr().unwrap().port();
+    let closed = Arc::new(AtomicBool::new(false));
+    let count = Arc::new(AtomicUsize::new(0));
+    let (is_closed, counted) = (closed.clone(), count.clone());
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            if is_closed.load(Ordering::SeqCst) {
+                counted.fetch_add(1, Ordering::SeqCst);
+                continue;
+            }
+            let server = tokio::net::TcpStream::connect((host.as_str(), port))
+                .await
+                .unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 64 * 1024];
+                while let Ok(read @ 1..) = from_client.read(&mut buffer).await {
+                    let sent = &mut buffer[..read];
+                    let kill = b"KILL QUERY";
+                    if let Some(at) = sent.windows(kill.len()).position(|w| w == kill) {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        // As long as what it takes the place of.
+                        sent[at..at + kill.len()].copy_from_slice(b"SELECT 1 +");
+                    }
+                    if to_server.write_all(sent).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let params = ConnectParams {
+        host: "127.0.0.1".into(),
+        port: local,
+        user: "spelaion".into(),
+        password: Some(Secret::new("spelaion")),
+        database: "spelaion".into(),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    let conn = driver.connect(&params).await.expect("connecting");
+    closed.store(stuck == Stuck::TakesNoConnection, Ordering::SeqCst);
+    (Arc::from(conn), count)
+}
+
+/// SDB-852: a server that does not stop the statement, or takes no connection, was asked every
+/// 50 ms without end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_does_not_stop_the_statement_is_asked_a_few_times() {
+    let mut cases = tokio::task::JoinSet::new();
+    for stuck in [Stuck::KillsStopNothing, Stuck::TakesNoConnection] {
+        for (label, driver, host, port) in servers() {
+            cases.spawn(async move {
+                let (conn, count) = through_a_port(&driver, host, port, stuck).await;
+                let cancel = conn.cancel_handle();
+                let task = tokio::spawn(run(conn.clone(), "select sleep(9)"));
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                cancel.cancel().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(7)).await;
+                assert_eq!(count.load(Ordering::SeqCst), 6, "{label}: the first cancel");
+                // It gave up: cancelling again asks again.
+                cancel.cancel().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(count.load(Ordering::SeqCst) > 6, "{label}: the second one");
+                // The wait for the next try ends with the statement: it holds nothing back.
+                let _ = task.await;
+                let next = std::time::Instant::now();
+                assert_eq!(value(&conn, "select 42").await, "42", "{label}");
+                assert!(next.elapsed() < Duration::from_secs(1), "{label}");
+            });
+        }
+    }
+    while let Some(case) = cases.join_next().await {
+        case.unwrap();
     }
 }
