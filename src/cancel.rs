@@ -10,9 +10,11 @@
 //! it applies to every statement sent before it, queued or running.
 //! - A statement that has not started when its cancel arrives never starts: the actor checks
 //!   before it runs one, and answers that it was cancelled.
-//! - A statement that is running gets `KILL QUERY` again every [`KILL_AGAIN_EVERY`] until it
-//!   ends, over one connection kept for that, so a `KILL` that arrived before the statement
-//!   reached the server is followed by one it sees.
+//! - A statement that is running gets `KILL QUERY` again, a few times and further and further
+//!   apart ([`KILL_AGAIN_AFTER`]) while it has not ended, over one connection kept for that, so
+//!   a `KILL` that arrived before the statement reached the server is followed by one it sees.
+//!   A server that does not stop it, or that takes no connection, is then left alone until
+//!   someone cancels again (SDB-852).
 //! - A cancel never reaches a statement sent after it. A `KILL` is sent only while a cancelled
 //!   statement is running, and while one is on its way the actor starts nothing (it waits in
 //!   [`Canceller::begin`]); the server forgets a `KILL QUERY` when its next statement starts.
@@ -31,9 +33,18 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts};
 use spelaion_driver_api::{CancelHandle, Result};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
-/// How often a running cancelled statement is killed again.
-const KILL_AGAIN_EVERY: Duration = Duration::from_millis(50);
+/// How long after each try a running cancelled statement is killed again.
+const KILL_AGAIN_AFTER: [Duration; 5] = [
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+    Duration::from_millis(3200),
+];
+/// How often a cancel looks again at a statement that has not started.
+const LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// What a cancel names, read when the connection opened.
 #[derive(Debug, Clone, Copy)]
@@ -159,9 +170,14 @@ impl Canceller {
         self.changed.notify_waiters();
     }
 
-    /// Kills the running cancelled statement until every cancelled statement has finished.
+    /// Kills the running cancelled statement until every cancelled statement has finished, or
+    /// the tries run out.
     async fn kill_until_done(self: Arc<Self>) {
         let mut admin: Option<Conn> = None;
+        // The statement being killed, the waits left for it and when its next try is.
+        let mut trying = None;
+        let mut waits = KILL_AGAIN_AFTER.into_iter();
+        let mut next = Some(Instant::now());
         loop {
             let mut notified = pin!(self.changed.notified());
             notified.as_mut().enable();
@@ -171,14 +187,32 @@ impl Canceller {
                     state.interrupter = false;
                     break;
                 }
-                state.running.filter(|id| *id <= state.cancelled_up_to)
+                let running = state.running.filter(|id| *id <= state.cancelled_up_to);
+                if running.is_some() && running != trying {
+                    trying = running;
+                    waits = KILL_AGAIN_AFTER.into_iter();
+                    next = Some(Instant::now());
+                }
+                if running.is_some() && next.is_none() {
+                    // The next cancel starts another task.
+                    state.interrupter = false;
+                    break;
+                }
+                running
             };
+            if let (Some(_), Some(at)) = (running, next)
+                && Instant::now() < at
+            {
+                // Whatever changes is looked at: the statement may have ended.
+                let _ = tokio::time::timeout_at(at, notified).await;
+                continue;
+            }
             match (running, admin.as_mut()) {
                 (Some(_), None) => {
                     // Connected first, without holding the actor back meanwhile.
                     admin = crate::open(self.opts.clone(), self.timeout).await.ok();
                     if admin.is_none() {
-                        let _ = tokio::time::timeout(KILL_AGAIN_EVERY, notified).await;
+                        next = waits.next().map(|wait| Instant::now() + wait);
                     }
                 }
                 (Some(_), Some(conn)) => {
@@ -201,12 +235,12 @@ impl Canceller {
                         if sent.is_err() {
                             admin = None;
                         }
-                        tokio::time::sleep(KILL_AGAIN_EVERY).await;
+                        next = waits.next().map(|wait| Instant::now() + wait);
                     }
                 }
                 (None, _) => {
                     // Still queued, or between two cancelled statements.
-                    let _ = tokio::time::timeout(KILL_AGAIN_EVERY, notified).await;
+                    let _ = tokio::time::timeout(LOOK_EVERY, notified).await;
                 }
             }
         }
