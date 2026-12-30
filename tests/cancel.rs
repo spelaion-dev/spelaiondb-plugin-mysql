@@ -209,6 +209,17 @@ enum Stuck {
     KillsGetNoAnswer,
     /// Takes every new connection to another server, at this address.
     AnotherServer(&'static str, u16),
+    /// As a proxy in front of two replicas: it numbers its connections itself, takes a `KILL` of
+    /// its own numbers, and sends the rest of what a new connection asks to the server at this
+    /// address.
+    OwnNumbers(&'static str, u16),
+}
+
+/// Where the connection's number is in a server's first packet: after its version.
+fn number_at(greeting: &[u8]) -> std::ops::Range<usize> {
+    let version = greeting[5..].iter().position(|b| *b == 0).unwrap();
+    let at = 5 + version + 1;
+    at..at + 4
 }
 
 /// Connects through a local port that is `stuck` while the flag it gives says so, and counts what
@@ -226,6 +237,11 @@ async fn through_a_port(
     let on = Arc::new(AtomicBool::new(false));
     let count = Arc::new(AtomicUsize::new(0));
     let (is_on, counted) = (on.clone(), count.clone());
+    let direct = match stuck {
+        Stuck::OwnNumbers(..) => Some(connect(driver, &host, port).await),
+        _ => None,
+    };
+    let real = Arc::new(AtomicUsize::new(0));
     tokio::spawn(async move {
         let mut sessions = true;
         loop {
@@ -236,15 +252,38 @@ async fn through_a_port(
                 continue;
             }
             let (host, port, other) = match stuck {
-                Stuck::AnotherServer(host, port) if is_on.load(Ordering::SeqCst) => {
+                Stuck::AnotherServer(host, port) | Stuck::OwnNumbers(host, port)
+                    if is_on.load(Ordering::SeqCst) =>
+                {
                     (host, port, true)
                 }
                 _ => (host.as_str(), port, false),
             };
             let server = tokio::net::TcpStream::connect((host, port)).await.unwrap();
-            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_client, to_client) = client.into_split();
+            let to_client = Arc::new(tokio::sync::Mutex::new(to_client));
             let (mut from_server, mut to_server) = server.into_split();
-            tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+            let (answers, number) = (to_client.clone(), real.clone());
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 64 * 1024];
+                let mut greets = matches!(stuck, Stuck::OwnNumbers(..));
+                while let Ok(read @ 1..) = from_server.read(&mut buffer).await {
+                    let answer = &mut buffer[..read];
+                    if std::mem::take(&mut greets) {
+                        let at = number_at(answer);
+                        let at = &mut answer[at];
+                        let given = u32::from_le_bytes(at.try_into().unwrap());
+                        if session {
+                            number.store(given as usize, Ordering::SeqCst);
+                        }
+                        at.copy_from_slice(&(given + 1_000_000).to_le_bytes());
+                    }
+                    if answers.lock().await.write_all(answer).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let (direct, real) = (direct.clone(), real.clone());
             let (counted, is_on) = (counted.clone(), is_on.clone());
             tokio::spawn(async move {
                 let mut buffer = vec![0; 64 * 1024];
@@ -260,6 +299,17 @@ async fn through_a_port(
                     if let Some(at) = sent.windows(kill.len()).position(|w| w == kill) {
                         if other || !matches!(stuck, Stuck::AnotherServer(..)) {
                             counted.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if let Some(direct) = &direct {
+                            let number = real.load(Ordering::SeqCst);
+                            let own = format!("KILL QUERY {}", number + 1_000_000);
+                            assert_eq!(&sent[at..], own.as_bytes());
+                            let kill = format!("KILL QUERY {number}");
+                            let kill = Box::leak(kill.into_boxed_str());
+                            run(direct.clone(), kill).await.unwrap();
+                            let ok = [7, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+                            to_client.lock().await.write_all(&ok).await.unwrap();
+                            continue;
                         }
                         if stuck == Stuck::KillsGetNoAnswer {
                             std::future::pending::<()>().await;
@@ -363,7 +413,7 @@ async fn a_write_that_was_done_in_spite_of_its_cancel_says_so() {
             }
             assert_eq!(value(&conn, "select @sdb856").await, "3", "{label}");
             if label == "mariadb" {
-                for write in ["analyze update {t} set id = 7", "analyze format=json update {t} set id = 8"] {
+                for write in ["/* one two three four five six */ analyze update {t} set id = 6", "analyze update {t} set id = 7", "analyze format=json update {t} set id = 8"] {
                     let task = held_through_its_kills(&conn, &count, &on, sql(write)).await;
                     assert!(task.is_ok(), "{label}: {write}: {task:?}");
                 }
@@ -410,6 +460,29 @@ async fn a_kill_goes_to_no_other_server() {
         on.store(false, Ordering::SeqCst);
         cancelled(label, "once its server is reached", task).await;
         assert_eq!(value(&conn, "select 42").await, "42", "{label}");
+    }
+}
+
+/// SDB-866: MaxScale and ProxySQL stop a query by the number they gave its connection. Which server
+/// answers a new connection's questions says nothing there, and it may well be another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_with_its_own_numbers_is_always_sent_the_kill() {
+    let servers = servers();
+    let Some((host, other)) = servers.last().map(|s| (s.2.clone(), s.3)) else {
+        return;
+    };
+    let host: &'static str = Box::leak(host.into_boxed_str());
+    for (label, driver, own_host, port) in servers {
+        let stuck = Stuck::OwnNumbers(host, other);
+        let (conn, count, _) = through_a_port(&driver, own_host, port, stuck).await;
+        for _ in 0..3 {
+            let task = tokio::spawn(run(conn.clone(), "select sleep(60)"));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            conn.cancel_handle().cancel().await.unwrap();
+            cancelled(label, "through the proxy", task).await;
+            assert_eq!(value(&conn, "select 42").await, "42", "{label}");
+        }
+        assert!(count.load(Ordering::SeqCst) >= 3, "{label}");
     }
 }
 
