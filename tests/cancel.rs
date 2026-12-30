@@ -205,6 +205,10 @@ enum Stuck {
     TakesNoConnection,
     /// Holds back what the first connection, the session's, sends.
     HoldsTheStatement,
+    /// Keeps the `KILL QUERY`, and never answers it.
+    KillsGetNoAnswer,
+    /// Takes every new connection to another server, at this address.
+    AnotherServer(&'static str, u16),
 }
 
 /// Connects through a local port that is `stuck` while the flag it gives says so, and counts what
@@ -231,9 +235,13 @@ async fn through_a_port(
                 counted.fetch_add(1, Ordering::SeqCst);
                 continue;
             }
-            let server = tokio::net::TcpStream::connect((host.as_str(), port))
-                .await
-                .unwrap();
+            let (host, port, other) = match stuck {
+                Stuck::AnotherServer(host, port) if is_on.load(Ordering::SeqCst) => {
+                    (host, port, true)
+                }
+                _ => (host.as_str(), port, false),
+            };
+            let server = tokio::net::TcpStream::connect((host, port)).await.unwrap();
             let (mut from_client, mut to_client) = client.into_split();
             let (mut from_server, mut to_server) = server.into_split();
             tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
@@ -250,7 +258,12 @@ async fn through_a_port(
                     }
                     let kill = b"KILL QUERY";
                     if let Some(at) = sent.windows(kill.len()).position(|w| w == kill) {
-                        counted.fetch_add(1, Ordering::SeqCst);
+                        if other || !matches!(stuck, Stuck::AnotherServer(..)) {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if stuck == Stuck::KillsGetNoAnswer {
+                            std::future::pending::<()>().await;
+                        }
                         if stuck == Stuck::KillsStopNothing && is_on.load(Ordering::SeqCst) {
                             // As long as what it takes the place of.
                             sent[at..at + kill.len()].copy_from_slice(b"SELECT 1 +");
@@ -349,6 +362,12 @@ async fn a_write_that_was_done_in_spite_of_its_cancel_says_so() {
                 assert_eq!(left, rows, "{label}: {write}");
             }
             assert_eq!(value(&conn, "select @sdb856").await, "3", "{label}");
+            if label == "mariadb" {
+                for write in ["analyze update {t} set id = 7", "analyze format=json update {t} set id = 8"] {
+                    let task = held_through_its_kills(&conn, &count, &on, sql(write)).await;
+                    assert!(task.is_ok(), "{label}: {write}: {task:?}");
+                }
+            }
             // One that gives rows may have been cut, and says it only there.
             let task = held_through_its_kills(&conn, &count, &on, sql("optimize table {t}")).await;
             assert!(matches!(task, Err(DriverError::Cancelled)), "{label}: {task:?}");
@@ -357,6 +376,55 @@ async fn a_write_that_was_done_in_spite_of_its_cancel_says_so() {
     }
     while let Some(case) = cases.join_next().await {
         case.unwrap();
+    }
+}
+
+/// SDB-866: behind a balancer the `KILL` could reach another server, whose connection of the same
+/// number is someone else's: their query was stopped, and one's own ran to its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_goes_to_no_other_server() {
+    let servers = servers();
+    let others: Vec<(&'static str, u16)> = servers
+        .iter()
+        .rev()
+        .map(|(_, _, host, port)| (&*Box::leak(host.clone().into_boxed_str()), *port))
+        .collect();
+    if servers.len() < 2 {
+        eprintln!("two servers are needed: test skipped");
+        return;
+    }
+    for ((label, driver, host, port), (other, other_port)) in servers.into_iter().zip(others) {
+        let stuck = Stuck::AnotherServer(other, other_port);
+        let (conn, count, on) = through_a_port(&driver, host, port, stuck).await;
+        let task = tokio::spawn(run(conn.clone(), "select sleep(60)"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        conn.cancel_handle().cancel().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "{label}: the other was asked"
+        );
+        assert!(!task.is_finished(), "{label}");
+        // The next try reaches its own server.
+        on.store(false, Ordering::SeqCst);
+        cancelled(label, "once its server is reached", task).await;
+        assert_eq!(value(&conn, "select 42").await, "42", "{label}");
+    }
+}
+
+/// SDB-866: what ran after a statement whose `KILL` got no answer waited for it without end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_with_no_answer_does_not_hold_the_next_statement_for_ever() {
+    for (label, driver, host, port) in servers() {
+        let (conn, count, _) = through_a_port(&driver, host, port, Stuck::KillsGetNoAnswer).await;
+        let task = tokio::spawn(run(conn.clone(), "select sleep(1)"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        conn.cancel_handle().cancel().await.unwrap();
+        let _ = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1, "{label}");
+        let next = tokio::time::timeout(LIMIT, value(&conn, "select 42")).await;
+        assert_eq!(next.as_deref(), Ok("42"), "{label}: it still waits");
     }
 }
 

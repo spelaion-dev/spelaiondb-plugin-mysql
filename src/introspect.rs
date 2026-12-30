@@ -322,7 +322,7 @@ async fn describe(
             )
             .await?
         }
-        Server::StarRocks | Server::Mysql => Vec::new(),
+        Server::StarRocks | Server::Mysql | Server::Tidb => Vec::new(),
     };
 
     let mut columns = ByTable::new(one, columns);
@@ -461,7 +461,7 @@ fn table_info(
         // its key columns being its first ones, in key order. Only on StarRocks: MySQL also says
         // `PRI` for a unique index when a table has no primary key.
         Server::StarRocks => primary_key = starrocks_primary_key(&column_rows),
-        Server::Mysql => {}
+        Server::Mysql | Server::Tidb => {}
     }
     let indexes = indexes
         .into_iter()
