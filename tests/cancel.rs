@@ -310,40 +310,73 @@ async fn a_statement_the_first_kills_did_not_stop_is_asked_slowly_and_stopped_la
 /// ran it again had its rows twice.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_that_was_done_in_spite_of_its_cancel_says_so() {
+    let mut cases = tokio::task::JoinSet::new();
     for (label, driver, host, port) in servers() {
-        let (conn, count, on) = through_a_port(&driver, host, port, Stuck::HoldsTheStatement).await;
-        on.store(false, Ordering::SeqCst);
-        let table = format!("sdb856_{}", std::process::id());
-        let sql = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
-        run(conn.clone(), sql(format!("create table {table} (id int)")))
-            .await
-            .unwrap();
-        on.store(true, Ordering::SeqCst);
-        let insert = sql(format!("insert into {table} values (1), (2)"));
-        let task = tokio::spawn(run(conn.clone(), insert));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        conn.cancel_handle().cancel().await.unwrap();
-        // Between two tries: the next one is more than a second away.
-        while count.load(Ordering::SeqCst) < 4 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        on.store(false, Ordering::SeqCst);
-        let events = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
-        let rows = value(&conn, sql(format!("select count(*) from {table}"))).await;
-        run(conn.clone(), sql(format!("drop table {table}")))
-            .await
-            .unwrap();
-        assert_eq!(rows, "2", "{label}");
-        let events = events.unwrap_or_else(|e| panic!("{label}: {e}"));
-        assert!(
-            matches!(
-                events.last(),
-                Some(ExecEvent::Done {
-                    rows_affected: Some(2)
-                })
-            ),
-            "{label}: {events:?}"
-        );
+        cases.spawn(async move {
+            let (conn, count, on) =
+                through_a_port(&driver, host, port, Stuck::HoldsTheStatement).await;
+            on.store(false, Ordering::SeqCst);
+            let table = format!("sdb856_{}", std::process::id());
+            let sql = |text: &str| -> &'static str {
+                Box::leak(text.replace("{t}", &table).into_boxed_str())
+            };
+            run(conn.clone(), sql("create table {t} (id int)"))
+                .await
+                .unwrap();
+            // What it says it changed, and the rows that the table has after it.
+            let mut writes = vec![
+                ("insert into {t} values (1), (2), (3), (4)", Some(4), "4"),
+                ("/*!50000 delete from {t} where id = 4 */", None, "3"),
+                ("select count(*) from {t} into @sdb856", None, "3"),
+            ];
+            if label == "mysql" {
+                writes.push((
+                    "with a as (select 1 id) delete {t} from {t} join a using (id)",
+                    None,
+                    "2",
+                ));
+            } else {
+                writes.push(("delete from {t} where id = 1 returning id", None, "2"));
+            }
+            for (write, affected, rows) in writes {
+                let task = held_through_its_kills(&conn, &count, &on, sql(write)).await;
+                let events = task.unwrap_or_else(|e| panic!("{label}: {write}: {e}"));
+                assert!(
+                    matches!(events.last(), Some(ExecEvent::Done { rows_affected }) if *rows_affected == affected),
+                    "{label}: {write}: {events:?}"
+                );
+                let left = value(&conn, sql("select count(*) from {t}")).await;
+                assert_eq!(left, rows, "{label}: {write}");
+            }
+            assert_eq!(value(&conn, "select @sdb856").await, "3", "{label}");
+            // One that gives rows may have been cut, and says it only there.
+            let task = held_through_its_kills(&conn, &count, &on, sql("optimize table {t}")).await;
+            assert!(matches!(task, Err(DriverError::Cancelled)), "{label}: {task:?}");
+            run(conn.clone(), sql("drop table {t}")).await.unwrap();
+        });
     }
+    while let Some(case) = cases.join_next().await {
+        case.unwrap();
+    }
+}
+
+/// Runs `sql`, which reaches the server between two tries of its cancel.
+async fn held_through_its_kills(
+    conn: &Arc<dyn Connection>,
+    count: &AtomicUsize,
+    on: &AtomicBool,
+    sql: &'static str,
+) -> Result<Vec<ExecEvent>, DriverError> {
+    let before = count.load(Ordering::SeqCst);
+    on.store(true, Ordering::SeqCst);
+    let task = tokio::spawn(run(conn.clone(), sql));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    conn.cancel_handle().cancel().await.unwrap();
+    // The try after the fourth is more than a second away.
+    while count.load(Ordering::SeqCst) < before + 4 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    on.store(false, Ordering::SeqCst);
+    tokio::time::timeout(LIMIT, task).await.unwrap().unwrap()
 }

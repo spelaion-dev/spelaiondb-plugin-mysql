@@ -479,7 +479,7 @@ async fn execute(
         Err(e) => return refused(e, sql, events).await,
     };
     match streamed {
-        Ok(rows_affected) => complete(conn, sql, rows_affected, events, killed).await,
+        Ok(read) => complete(conn, sql, read, events, killed).await,
         Err(outcome) => outcome,
     }
 }
@@ -513,7 +513,7 @@ async fn execute_prepared(
         Err(e) => return refused(e, sql, events).await,
     };
     match streamed {
-        Ok(rows_affected) => complete(conn, sql, rows_affected, events, killed).await,
+        Ok(read) => complete(conn, sql, read, events, killed).await,
         Err(outcome) => outcome,
     }
 }
@@ -583,14 +583,21 @@ async fn refused(
     }
 }
 
-/// Streams a statement's first result set to its end and returns its affected rows, when it
-/// counts them; `Err` when it stopped before that (the reason is already sent).
+/// How a statement that was read to its end answered.
+struct Answered {
+    /// It gave a result, even with no rows.
+    columns: bool,
+    /// When it counts them.
+    rows_affected: Option<u64>,
+}
+
+/// Streams a statement's first result set to its end; `Err` when it stopped before that (the reason is already sent).
 async fn stream<P: mysql_async::prelude::Protocol>(
     mut result: mysql_async::QueryResult<'_, '_, P>,
     sql: &str,
     batch_size: usize,
     events: &mpsc::Sender<Result<ExecEvent>>,
-) -> std::result::Result<Option<u64>, ExecutionOutcome> {
+) -> std::result::Result<Answered, ExecutionOutcome> {
     let send = |event| async move { events.send(event).await.is_ok() };
     let columns = result.columns().unwrap_or_else(|| Arc::from(Vec::new()));
     if !columns.is_empty() {
@@ -654,14 +661,17 @@ async fn stream<P: mysql_async::prelude::Protocol>(
         send(Err(map_error_in(e, sql))).await;
         return Err(ExecutionOutcome::Uncertain);
     }
-    Ok((columns.is_empty() && reports_row_count(sql)).then_some(affected))
+    Ok(Answered {
+        columns: !columns.is_empty(),
+        rows_affected: (columns.is_empty() && reports_row_count(sql)).then_some(affected),
+    })
 }
 
 /// Ends a statement whose result was read whole: its warnings, then `Done`.
 async fn complete(
     conn: &mut Conn,
     sql: &str,
-    rows_affected: Option<u64>,
+    answered: Answered,
     events: &mpsc::Sender<Result<ExecEvent>>,
     killed: &(dyn Fn() -> bool + Sync),
 ) -> ExecutionOutcome {
@@ -675,13 +685,16 @@ async fn complete(
             }
         }
     }
-    // A read killed while it ran may still end without an error (MySQL's `SLEEP()` returns 1):
-    // it was cancelled, and says so (SDB-222). Any other did what it says, and "cancelled" would
-    // have the person run it again (SDB-856).
-    if killed() && only_reads(sql) {
+    // What gives a result may be killed and end without an error (`SLEEP()` returns 1, `OPTIMIZE`
+    // tells it in a row): it was cancelled, and says so (SDB-222). A statement that gives none,
+    // however it starts (`WITH … DELETE`, `SELECT … INTO`), or that writes and gives one
+    // (`INSERT … RETURNING`), did what it says: "cancelled" would have the person run it again
+    // (SDB-856).
+    if killed() && answered.columns && !reports_row_count(sql) {
         send(Err(DriverError::Cancelled)).await;
         return ExecutionOutcome::Complete;
     }
+    let rows_affected = answered.rows_affected;
     send(Ok(ExecEvent::Done { rows_affected })).await;
     ExecutionOutcome::Complete
 }
@@ -778,15 +791,6 @@ fn reports_row_count(sql: &str) -> bool {
     const COUNTED: &[&str] = &["insert", "update", "delete", "replace", "load", "call"];
     let first = dialect::first_word(sql);
     COUNTED.iter().any(|k| first.eq_ignore_ascii_case(k))
-}
-
-/// A statement that writes nothing when it is one of these and gives a result.
-fn only_reads(sql: &str) -> bool {
-    const READS: &[&str] = &[
-        "select", "with", "show", "table", "values", "explain", "describe", "desc", "",
-    ];
-    let first = dialect::first_word(sql);
-    READS.iter().any(|k| first.eq_ignore_ascii_case(k))
 }
 
 /// A prepared statement takes at most 65,535 placeholders.
