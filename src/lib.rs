@@ -675,9 +675,10 @@ async fn complete(
             }
         }
     }
-    // A statement killed while it ran may still end without an error (MySQL's `SLEEP()`
-    // returns 1): it was cancelled, and says so (SDB-222).
-    if killed() {
+    // A read killed while it ran may still end without an error (MySQL's `SLEEP()` returns 1):
+    // it was cancelled, and says so (SDB-222). Any other did what it says, and "cancelled" would
+    // have the person run it again (SDB-856).
+    if killed() && only_reads(sql) {
         send(Err(DriverError::Cancelled)).await;
         return ExecutionOutcome::Complete;
     }
@@ -777,6 +778,15 @@ fn reports_row_count(sql: &str) -> bool {
     const COUNTED: &[&str] = &["insert", "update", "delete", "replace", "load", "call"];
     let first = dialect::first_word(sql);
     COUNTED.iter().any(|k| first.eq_ignore_ascii_case(k))
+}
+
+/// A statement that writes nothing when it is one of these and gives a result.
+fn only_reads(sql: &str) -> bool {
+    const READS: &[&str] = &[
+        "select", "with", "show", "table", "values", "explain", "describe", "desc", "",
+    ];
+    let first = dialect::first_word(sql);
+    READS.iter().any(|k| first.eq_ignore_ascii_case(k))
 }
 
 /// A prepared statement takes at most 65,535 placeholders.
