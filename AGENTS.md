@@ -20,7 +20,13 @@ says only what is different in this repository.
   search; SpelaionDB's ADR-091), and its columns must all be text. Cancel is `KILL QUERY` from a second connection,
   remembered for what was sent before it (`cancel.rs`, SpelaionDB's SDB-222): a queued
   statement never starts, a running one is killed again until it ends, and the actor starts
-  nothing while a `KILL` is on its way, so it never reaches a later statement. `tests/cancel.rs`
+  nothing while a `KILL` is on its way, for 5 seconds at most. A `KILL` that lands later stops
+  nothing on MySQL and MariaDB: it carries the time until which it is good. **What stays**
+  (SpelaionDB's SDB-874): TiDB, GreptimeDB, StarRocks and a proxy with its own connection numbers
+  get a plain `KILL`, and one that lands after those 5 seconds could cut the next statement. And
+  behind a balancer, two servers that say the same of themselves (a copy with the same
+  `server_uuid`, name and port), or one that does not answer that question on connecting, are not
+  told apart: the `KILL` could stop another query of the same number there. `tests/cancel.rs`
   cancels before, at and during a statement's start on both servers, each bounded to 10 s.
   `describe_tables` (SpelaionDB's SDB-220) is every table of a schema in the catalog queries of
   one: both go through `introspect::describe`, with or without the table's name, so the two

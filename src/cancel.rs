@@ -24,7 +24,10 @@
 //!   number is someone else's: that connection is closed, and the next try opens a new one
 //!   (SDB-866). A proxy with connection numbers of its own (MaxScale, ProxySQL) takes a `KILL` of
 //!   them whichever server answers its questions: there every `KILL` is sent.
-//! - A `KILL` with no answer holds the next statement back for [`KILL_ANSWERS_IN`] and no more.
+//! - A `KILL` with no answer holds the next statement back for [`KILL_ANSWERS_IN`] and no more. One
+//!   that lands later stops nothing: it carries the time until which it is good, by the server's own
+//!   clock ([`Clock`], SDB-874). Only MySQL and MariaDB take one: TiDB, GreptimeDB, StarRocks and a
+//!   proxy with its own numbers get a plain one, which could still cut the next statement.
 //!
 //! MySQL ends `SLEEP()` with 1 instead of an error when it is killed: a read that got a `KILL`
 //! while it ran ends as cancelled even when the server says it succeeded
@@ -59,8 +62,8 @@ fn waits() -> impl Iterator<Item = Duration> {
         .chain(std::iter::repeat(THEN_EVERY))
 }
 
-/// The most a `KILL` is waited for, while nothing else is sent. One that landed later still could
-/// reach the next statement: long enough for any server that works.
+/// The most a `KILL` is waited for, while nothing else is sent, and how long it is good for
+/// ([`Clock`]).
 const KILL_ANSWERS_IN: Duration = Duration::from_secs(5);
 
 /// How often a cancel looks again at a statement that has not started.
@@ -75,8 +78,48 @@ pub(crate) enum CancelTarget {
     Greptime(u32),
 }
 
-/// Which server a connection reached, by what it says of itself: MySQL's `server_uuid`, MariaDB's
-/// `server_uid` and, for those with neither, the name, port and number of the server.
+/// The server's time in microseconds, in UTC: a clock change of its time zone does not move it.
+const SERVER_TIME: &str = "TO_SECONDS(UTC_TIMESTAMP(6)) * 1000000 + MICROSECOND(UTC_TIMESTAMP(6))";
+/// Server error "Unknown thread id".
+const ER_NO_SUCH_THREAD: u16 = 1094;
+
+/// What the server's clock said, and when: a `KILL` says by it until when it is good.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    said: u64,
+    /// When its answer was here. It said it before, so what is counted from here is never late.
+    at: Instant,
+}
+
+impl Clock {
+    /// `None` when the server does not say.
+    async fn read(conn: &mut Conn) -> Option<Clock> {
+        let said = conn.query_first(format!("SELECT {SERVER_TIME}")).await;
+        let said = said.ok()??;
+        let at = Instant::now();
+        Some(Clock { said, at })
+    }
+
+    /// `KILL QUERY` of `id` for as long as the next statement waits for it, and of no connection
+    /// (none has the number 0) from then on.
+    fn kill(self, id: u32, now: Instant) -> String {
+        let until = now.duration_since(self.at) + KILL_ANSWERS_IN;
+        let until = self.said + u64::try_from(until.as_micros()).unwrap_or(0);
+        format!("KILL QUERY IF({SERVER_TIME} < {until}, {id}, 0)")
+    }
+}
+
+/// The connection a cancel kills from.
+struct Admin {
+    conn: Conn,
+    /// `None` when the server takes only a plain `KILL`.
+    clock: Option<Clock>,
+}
+
+/// Which server a connection reached, by what it says of itself: MySQL's `server_uuid` or MariaDB's
+/// `server_uid`, with its name and port. Its number too when it has neither of the first two, and
+/// only then: it can be changed while the server runs, and no cancel would work until the person
+/// connected again (SDB-874).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Identity(Vec<(String, String)>);
 
@@ -91,10 +134,19 @@ impl Identity {
             .await
             .ok()?;
         let text = |row: &mysql_async::Row, at| row.get_opt::<String, _>(at)?.ok();
-        let mut said: Vec<(String, String)> = rows
+        let said = rows
             .iter()
-            .filter_map(|row| Some((text(row, 0)?, text(row, 1)?)))
-            .collect();
+            .filter_map(|row| Some((text(row, 0)?, text(row, 1)?)));
+        Identity::of(said.collect())
+    }
+
+    fn of(mut said: Vec<(String, String)>) -> Option<Identity> {
+        if said
+            .iter()
+            .any(|(name, _)| name == "server_uuid" || name == "server_uid")
+        {
+            said.retain(|(name, _)| name != "server_id");
+        }
         said.sort();
         (!said.is_empty()).then_some(Identity(said))
     }
@@ -131,6 +183,8 @@ pub(crate) struct Canceller {
     /// The server the statements run on. `None` when it does not say, or when its numbers are not
     /// another server's too (TiDB, GreptimeDB, a proxy's own): every `KILL` is sent then.
     server: Option<Identity>,
+    /// A `KILL` may carry until when it is good ([`Clock`]).
+    expires: bool,
 }
 
 /// What the actor does with a statement.
@@ -146,6 +200,7 @@ impl Canceller {
         timeout: Duration,
         target: CancelTarget,
         server: Option<Identity>,
+        expires: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
@@ -154,11 +209,12 @@ impl Canceller {
             timeout,
             target,
             server,
+            expires,
         })
     }
 
     /// A connection to kill from, if it is to the server that runs the statements.
-    async fn admin(&self) -> Option<Conn> {
+    async fn admin(&self) -> Option<Admin> {
         let mut conn = crate::open(self.opts.clone(), self.timeout).await.ok()?;
         if let Some(server) = &self.server {
             let reached = tokio::time::timeout(self.timeout, Identity::read(&mut conn)).await;
@@ -167,7 +223,13 @@ impl Canceller {
                 return None;
             }
         }
-        Some(conn)
+        let clock = match self.expires {
+            true => tokio::time::timeout(self.timeout, Clock::read(&mut conn))
+                .await
+                .ok()?,
+            false => None,
+        };
+        Some(Admin { conn, clock })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -239,7 +301,7 @@ impl Canceller {
 
     /// Kills the running cancelled statement until every cancelled statement has finished.
     async fn kill_until_done(self: Arc<Self>) {
-        let mut admin: Option<Conn> = None;
+        let mut admin: Option<Admin> = None;
         // The statement being killed, the waits left for it and when its next try is.
         let mut trying = None;
         let mut left = waits();
@@ -274,7 +336,7 @@ impl Canceller {
                         next = Instant::now() + left.next().unwrap_or(THEN_EVERY);
                     }
                 }
-                (Some(_), Some(conn)) => {
+                (Some(_), Some(admin_now)) => {
                     // Checked again with the flag set: the statement may have ended meanwhile.
                     let target = {
                         let mut state = self.lock();
@@ -288,7 +350,7 @@ impl Canceller {
                         }
                     };
                     if target {
-                        let sent = cancel_on(conn, self.target);
+                        let sent = cancel_on(admin_now, self.target);
                         let sent = tokio::time::timeout(KILL_ANSWERS_IN, sent).await;
                         self.lock().killing = false;
                         self.changed.notify_waiters();
@@ -304,8 +366,8 @@ impl Canceller {
                 }
             }
         }
-        if let Some(conn) = admin {
-            let _ = conn.disconnect().await;
+        if let Some(admin) = admin {
+            let _ = admin.conn.disconnect().await;
         }
     }
 }
@@ -340,11 +402,23 @@ impl CancelHandle for MysqlCancel {
 /// a single match is killed: with several frontends, the same connection id on another one is
 /// someone else's query.
 async fn cancel_on(
-    conn: &mut Conn,
+    admin: &mut Admin,
     target: CancelTarget,
 ) -> std::result::Result<(), mysql_async::Error> {
+    let conn = &mut admin.conn;
     match target {
-        CancelTarget::Mysql(id) => conn.query_drop(format!("KILL QUERY {id}")).await,
+        CancelTarget::Mysql(id) => {
+            if let Some(clock) = admin.clock {
+                match conn.query_drop(clock.kill(id, Instant::now())).await {
+                    // Something in between that reads the `KILL` itself, and knows a number only.
+                    Err(mysql_async::Error::Server(e)) if e.code != ER_NO_SUCH_THREAD => {
+                        admin.clock = None;
+                    }
+                    sent => return sent,
+                }
+            }
+            conn.query_drop(format!("KILL QUERY {id}")).await
+        }
         CancelTarget::Greptime(id) => {
             let processes: Vec<String> = conn
                 .exec(
@@ -358,5 +432,42 @@ async fn cancel_on(
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(values: &[(&str, &str)]) -> Option<Identity> {
+        let owned = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
+        Identity::of(values.iter().map(owned).collect())
+    }
+
+    #[test]
+    fn a_server_is_known_by_its_number_only_when_it_has_nothing_better() {
+        for own in ["server_uuid", "server_uid"] {
+            let one = said(&[(own, "a"), ("port", "3306"), ("server_id", "1")]);
+            let renumbered = said(&[(own, "a"), ("port", "3306"), ("server_id", "2")]);
+            let other = said(&[(own, "b"), ("port", "3306"), ("server_id", "1")]);
+            assert_eq!(one, renumbered, "{own}");
+            assert_ne!(one, other, "{own}");
+        }
+        assert_ne!(
+            said(&[("port", "3306"), ("server_id", "1")]),
+            said(&[("port", "3306"), ("server_id", "2")])
+        );
+        assert_eq!(said(&[]), None);
+    }
+
+    #[test]
+    fn a_kill_is_good_for_as_long_as_it_is_waited_for() {
+        let at = Instant::now();
+        let clock = Clock { said: 1_000, at };
+        let kill = clock.kill(7, at + Duration::from_secs(2));
+        assert_eq!(
+            kill,
+            format!("KILL QUERY IF({SERVER_TIME} < 7001000, 7, 0)")
+        );
     }
 }

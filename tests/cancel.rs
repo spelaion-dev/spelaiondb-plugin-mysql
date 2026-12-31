@@ -207,6 +207,10 @@ enum Stuck {
     HoldsTheStatement,
     /// Keeps the `KILL QUERY`, and never answers it.
     KillsGetNoAnswer,
+    /// Passes the `KILL QUERY` on 7 seconds later.
+    KillsComeLate,
+    /// Takes a `KILL QUERY` of a number, and refuses any other.
+    KillsOnlyNumbers,
     /// Takes every new connection to another server, at this address.
     AnotherServer(&'static str, u16),
     /// As a proxy in front of two replicas: it numbers its connections itself, takes a `KILL` of
@@ -314,6 +318,17 @@ async fn through_a_port(
                         if stuck == Stuck::KillsGetNoAnswer {
                             std::future::pending::<()>().await;
                         }
+                        if stuck == Stuck::KillsOnlyNumbers
+                            && !sent[at + kill.len() + 1].is_ascii_digit()
+                        {
+                            // An error packet: 1064, a syntax error.
+                            let error = b"\x0b\0\0\x01\xff\x28\x04#42000no";
+                            to_client.lock().await.write_all(error).await.unwrap();
+                            continue;
+                        }
+                        if stuck == Stuck::KillsComeLate {
+                            tokio::time::sleep(Duration::from_secs(7)).await;
+                        }
                         if stuck == Stuck::KillsStopNothing && is_on.load(Ordering::SeqCst) {
                             // As long as what it takes the place of.
                             sent[at..at + kill.len()].copy_from_slice(b"SELECT 1 +");
@@ -413,7 +428,7 @@ async fn a_write_that_was_done_in_spite_of_its_cancel_says_so() {
             }
             assert_eq!(value(&conn, "select @sdb856").await, "3", "{label}");
             if label == "mariadb" {
-                for write in ["/* one two three four five six */ analyze update {t} set id = 6", "analyze update {t} set id = 7", "analyze format=json update {t} set id = 8"] {
+                for write in ["/* analyze one two three four five six */ analyze update {t} set id = 6", "analyze update {t} set id = 7", "analyze format=json update {t} set id = 8"] {
                     let task = held_through_its_kills(&conn, &count, &on, sql(write)).await;
                     assert!(task.is_ok(), "{label}: {write}: {task:?}");
                 }
@@ -498,6 +513,76 @@ async fn a_kill_with_no_answer_does_not_hold_the_next_statement_for_ever() {
         assert_eq!(count.load(Ordering::SeqCst), 1, "{label}");
         let next = tokio::time::timeout(LIMIT, value(&conn, "select 42")).await;
         assert_eq!(next.as_deref(), Ok("42"), "{label}: it still waits");
+    }
+}
+
+/// SDB-874: a `KILL` that landed when it was not waited for any more cut the next statement, which
+/// nobody had cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_that_lands_late_stops_nothing() {
+    let mut cases = tokio::task::JoinSet::new();
+    for (label, driver, host, port) in servers() {
+        cases.spawn(async move {
+            let (conn, count, _) = through_a_port(&driver, host, port, Stuck::KillsComeLate).await;
+            let task = tokio::spawn(run(conn.clone(), "select sleep(1)"));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            conn.cancel_handle().cancel().await.unwrap();
+            let sent = std::time::Instant::now();
+            let _ = task.await.unwrap();
+            assert_eq!(count.load(Ordering::SeqCst), 1, "{label}");
+            // It starts when the `KILL` is given up, and runs while it lands.
+            assert_eq!(value(&conn, "select sleep(4)").await, "0", "{label}");
+            assert!(sent.elapsed() > Duration::from_secs(8), "{label}");
+        });
+    }
+    while let Some(case) = cases.join_next().await {
+        case.unwrap();
+    }
+}
+
+/// SDB-874: something in between may read the `KILL` itself, and know a number only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_with_a_number_alone_goes_when_the_other_is_refused() {
+    for (label, driver, host, port) in servers() {
+        let (conn, count, _) = through_a_port(&driver, host, port, Stuck::KillsOnlyNumbers).await;
+        let task = tokio::spawn(run(conn.clone(), "select sleep(60)"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        conn.cancel_handle().cancel().await.unwrap();
+        cancelled(label, "by its number alone", task).await;
+        assert_eq!(count.load(Ordering::SeqCst), 2, "{label}");
+        assert_eq!(value(&conn, "select 42").await, "42", "{label}");
+    }
+}
+
+/// SDB-874: the connections that were open when the server's number changed could not cancel until
+/// they connected again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_whose_number_changes_is_still_the_same() {
+    for (label, driver, host, port) in servers() {
+        let conn = connect(&driver, &host, port).await;
+        let params = ConnectParams {
+            host,
+            port,
+            user: "root".into(),
+            password: Some(Secret::new("spelaion-root")),
+            ..Default::default()
+        };
+        let root: Arc<dyn Connection> = Arc::from(driver.connect(&params).await.unwrap());
+        let number = value(&conn, "select @@global.server_id").await;
+        let set = |to: String| -> &'static str {
+            Box::leak(format!("set global server_id = {to}").into_boxed_str())
+        };
+        run(root.clone(), set("874".into())).await.unwrap();
+        let task = tokio::spawn(run(conn.clone(), SLOW));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        conn.cancel_handle().cancel().await.unwrap();
+        let ended = tokio::time::timeout(LIMIT, task).await;
+        run(root, set(number)).await.unwrap();
+        let ended = ended.unwrap_or_else(|_| panic!("{label}: it went on running"));
+        assert!(
+            matches!(ended.unwrap(), Err(DriverError::Cancelled)),
+            "{label}"
+        );
     }
 }
 

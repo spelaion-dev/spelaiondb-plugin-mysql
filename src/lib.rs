@@ -198,7 +198,8 @@ impl Driver for MysqlDriver {
             Server::Greptime(_) => (false, Some(BoundReads::Prepared)),
             Server::StarRocks => (false, None),
         };
-        let canceller = cancel::Canceller::new(opts, timeout, target, identity);
+        let expires = matches!(server, Server::Mysql) && !proxied;
+        let canceller = cancel::Canceller::new(opts, timeout, target, identity, expires);
         let (requests, receiver) = mpsc::channel(8);
         tokio::spawn(actor(
             conn,
@@ -806,17 +807,35 @@ fn reports_row_count(sql: &str) -> bool {
 }
 
 /// MariaDB's `ANALYZE UPDATE …` and MySQL's `EXPLAIN ANALYZE UPDATE …` do the write, and give its
-/// plan as rows.
+/// plan as rows. Read from the words of the code: a comment before them may say anything.
 fn analyzes_a_write(sql: &str) -> bool {
-    const WRITES: &[&str] = &["insert", "update", "delete", "replace"];
-    // `ANALYZE FORMAT = JSON UPDATE`, at the longest.
-    let first = dialect::first_word(sql);
-    (first.eq_ignore_ascii_case("analyze") || first.eq_ignore_ascii_case("explain"))
-        && sql
-            .split_whitespace()
-            .skip_while(|word| !word.eq_ignore_ascii_case("analyze"))
-            .take(6)
-            .any(|word| WRITES.iter().any(|w| word.eq_ignore_ascii_case(w)))
+    let one_of = |word: &str, list: &[&str]| list.iter().any(|w| word.eq_ignore_ascii_case(w));
+    let writes = |word: &str| one_of(word, &["insert", "update", "delete", "replace"]);
+    let code = MysqlDialect.code_ranges(sql).into_iter();
+    let mut words = code
+        .flat_map(|range| sql[range].split(|c: char| !c.is_alphanumeric() && c != '_'))
+        .filter(|word| !word.is_empty())
+        .peekable();
+    let _ = words.next_if(|word| one_of(word, &["explain", "describe", "desc"]));
+    if words
+        .next_if(|word| word.eq_ignore_ascii_case("analyze"))
+        .is_none()
+    {
+        return false;
+    }
+    if words
+        .next_if(|word| word.eq_ignore_ascii_case("format"))
+        .is_some()
+    {
+        // In quotes it is not among the words.
+        let _ = words.next_if(|word| one_of(word, &["json", "tree", "traditional"]));
+    }
+    match words.next() {
+        // The write is somewhere further on. To say "done" of a read is the lesser fault.
+        Some(word) if word.eq_ignore_ascii_case("with") => words.any(writes),
+        Some(word) => writes(word),
+        None => false,
+    }
 }
 
 /// A prepared statement takes at most 65,535 placeholders.
@@ -1297,6 +1316,36 @@ mod tests {
             "select @spelaion_p1, ?",
         ] {
             assert!(positional(refused, 1).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_write_that_is_analyzed_is_told_from_a_read() {
+        for sql in [
+            "analyze update t set a = 1",
+            "/* analyze one two three four five six */ analyze update t set a = 1",
+            "analyze /* one two three four five six */ update t set a = 1",
+            "ANALYZE FORMAT=JSON DELETE FROM t",
+            "analyze format = json insert into t values (1)",
+            "analyze format='json' replace into t values (1)",
+            "explain analyze -- all\n update t join u using (a) set t.a = 1",
+            "explain analyze format=tree delete t from t join u using (a)",
+            "explain analyze with a as (select 1 id) delete t from t join a using (id)",
+        ] {
+            assert!(analyzes_a_write(sql), "{sql}");
+        }
+        for sql in [
+            "analyze select 1 for update",
+            "analyze format=json select a from `update`",
+            "analyze table t",
+            "/* analyze update */ select sleep(1)",
+            "explain update t set a = 1",
+            "explain analyze select 'delete'",
+            "analyze format='json",
+            "analyze",
+            "",
+        ] {
+            assert!(!analyzes_a_write(sql), "{sql}");
         }
     }
 
